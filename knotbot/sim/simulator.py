@@ -153,6 +153,9 @@ class RopeSim:
         d = self.data
         if not (np.all(np.isfinite(d.qpos)) and np.all(np.isfinite(d.qvel))):
             return False
+        # MuJoCo silently resets mjData after a divergence (bad qacc): treat as unstable.
+        if d.warning[mujoco.mjtWarning.mjWARN_BADQACC].number > 0:
+            return False
         V = self.rope_centerline()
         if not np.all(np.isfinite(V)):
             return False

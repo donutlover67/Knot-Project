@@ -41,6 +41,10 @@ PARK_HEIGHT = 0.25  # m, idle gripper height
 # Soft-constraint parameters (see docs in RopeSim / report).
 CONTACT_SOLREF = (0.004, 1.0)  # stiffer than default (0.02, 1): limits rope-rope penetration
 CONTACT_SOLIMP = (0.95, 0.99, 0.001, 0.5, 2.0)
+# Rope geoms start generating contact force 0.5 mm before touching. This keeps
+# crossing strands >= ~0.94 diameters apart (axis to axis) even when dragged
+# hard, at the cost of the rope resting 0.5 mm above the table.
+ROPE_MARGIN = 0.0005
 WELD_SOLREF = (0.004, 1.0)
 WELD_SOLIMP = (0.95, 0.99, 0.001, 0.5, 2.0)
 
@@ -148,17 +152,16 @@ def build_mjcf(cfg: Config, vertices: np.ndarray) -> str:
   <visual>
     <global offwidth="{max(cc.width_px, 640)}" offheight="{max(cc.height_px, 480)}"/>
     <map znear="0.05" zfar="5"/>
-    <quality shadowsize="2048"/>
-    <headlight ambient="0.25 0.25 0.25" diffuse="0.35 0.35 0.35" specular="0 0 0"/>
+    <headlight ambient="0.28 0.28 0.28" diffuse="0.10 0.10 0.10" specular="0 0 0"/>
   </visual>
   <default>
     <geom solref="{_fmt(CONTACT_SOLREF)}" solimp="{_fmt(CONTACT_SOLIMP)}"/>
   </default>
   <worldbody>
     <light name="key" pos="0.3 -0.3 2.0" dir="-0.15 0.15 -1" directional="true"
-           diffuse="0.45 0.45 0.45" specular="0.05 0.05 0.05" castshadow="true"/>
+           diffuse="0.40 0.40 0.40" specular="0.03 0.03 0.03" castshadow="false"/>
     <light name="fill" pos="-0.4 0.4 2.0" dir="0.2 -0.2 -1" directional="true"
-           diffuse="0.2 0.2 0.2" specular="0 0 0" castshadow="false"/>
+           diffuse="0.12 0.12 0.12" specular="0 0 0" castshadow="false"/>
     <geom name="table" type="plane" size="{hx} {hy} 0.01" priority="1"
           friction="{rc.friction_table} 0.005 0.0001" rgba="{_fmt(tc.color_rgba)}"/>
     <camera name="{CAMERA_NAME}" pos="0 0 {cc.height}" xyaxes="1 0 0 0 1 0" fovy="{cc.fovy_deg}"/>
@@ -170,7 +173,7 @@ def build_mjcf(cfg: Config, vertices: np.ndarray) -> str:
         <config key="flat" value="true"/>
       </plugin>
       <joint kind="main" damping="{rc.joint_damping}"/>
-      <geom type="capsule" size="{rc.radius}" condim="3" mass="{seg_mass}"
+      <geom type="capsule" size="{rc.radius}" condim="3" margin="{ROPE_MARGIN}" mass="{seg_mass}"
             friction="{rc.friction_rope} 0.005 0.0001" rgba="{_fmt(rc.color_rgba)}"/>
     </composite>
     {"".join(grippers)}

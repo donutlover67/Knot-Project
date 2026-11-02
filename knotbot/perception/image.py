@@ -1,0 +1,782 @@
+"""Camera perception: overhead RGB-D frame -> ordered rope centerline + planar diagram.
+
+Pipeline (see :class:`CameraPerception`):
+
+1. Rope mask = "blue" chromaticity (lighting-invariant ratio test) AND height above a
+   robustly fitted table plane, cleaned with morphology; small blobs dropped.
+2. Skeleton (skimage) -> pixel graph (endpoint / junction clusters joined by pixel
+   chains). Short spurs are pruned. Junctions joined by a short edge are merged into
+   one crossing region when together they have 4 branches (an X that the skeleton
+   split into two T's).
+3. At each region the branches are paired by a maximum "straightness" matching
+   (local branch directions over ~15 px) so the rope goes straight through crossings.
+   The rope is traced from one endpoint to the other; every crossing region must be
+   traversed exactly twice.
+4. Heights: rope-top height from depth, centerline z = top - r. At each crossing the
+   pass whose pixels just outside the other strand's footprint are higher is OVER;
+   the under pass gets z = r there. xy comes from intersecting each pixel's ray with
+   the plane z = centerline height (the silhouette center of a cylinder lies on the
+   ray through its axis), which removes the perspective bias of using the top surface.
+5. Light smoothing, resample to ~1 cm, planar diagram.
+
+No MuJoCo; only numpy / scipy / scikit-image.
+"""
+
+from __future__ import annotations
+
+import itertools
+from dataclasses import dataclass, field
+from typing import Optional
+
+import numpy as np
+from scipy import ndimage as ndi
+from scipy.ndimage import gaussian_filter1d
+from skimage.morphology import disk, skeletonize
+
+from knotbot.config import Config
+from knotbot.core.types import CameraModel, Observation, SensorFrame
+from knotbot.perception.base import Perception
+from knotbot.topology.diagram import arc_length, planar_diagram
+
+_N8 = [(-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1)]
+
+
+# ------------------------------------------------------------------ params ----
+@dataclass
+class CameraPerceptionParams:
+    blue_ratio: float = 0.30  # (b - max(r, g)) / max(r, g, b) for rope pixels
+    blue_min_diff: float = 18.0  # b - max(r, g) in 0..255 units
+    min_height: float = 0.003  # m above table plane for a rope pixel
+    max_height: float = 0.08  # m; above this it is not rope on the table (e.g. an arm)
+    min_component_px: int = 120
+    spur_factor: float = 1.3  # spurs shorter than spur_factor * rope width (px) are pruned
+    merge_factor: float = 1.8  # junctions joined by an edge shorter than this * width merge
+    merge_t_factor: float = 5.0  # ... two T junctions (3 branches each) merge up to this
+    dir_skip_factor: float = 0.9  # skip this * width px next to a junction for direction
+    dir_len_px: float = 14.0  # length over which branch direction is estimated
+    trim_factor: float = 0.9  # trim branches this * width px away from junction pixels
+    ou_inner_factor: float = 0.65  # over/under samples: outside other strand by this * width
+    ou_outer_factor: float = 3.0  # ... and within this * width of the crossing center
+    under_radius: float = 0.016  # m, under pass set to z = r within this distance of center
+    smooth_sigma: float = 0.003  # m, smoothing of the traced path before resampling
+    spacing: float = 0.01  # m, output point spacing
+    length_tolerance: float = 0.25  # relative path length error for valid
+    max_bridge_factor: float = 4.0  # join broken pieces whose ends are within this * width
+
+
+# ------------------------------------------------------------- graph types ----
+@dataclass
+class _Edge:
+    a: int  # node id at chain[0]
+    b: int  # node id at chain[-1]
+    chain: np.ndarray  # (K, 2) int (row, col), node pixels included at both ends
+
+    @property
+    def length(self) -> float:
+        if len(self.chain) < 2:
+            return 0.0
+        return float(np.linalg.norm(np.diff(self.chain, axis=0), axis=1).sum())
+
+
+@dataclass
+class _Region:
+    nodes: list
+    pixels: np.ndarray  # (K, 2) core pixels (junction clusters + internal edges)
+    center: np.ndarray  # (2,) row, col
+    ends: list = field(default_factory=list)  # [(edge_id, side)] side 0 -> chain[0] at region
+    dirs: list = field(default_factory=list)  # outward unit directions (row, col)
+    pairing: dict = field(default_factory=dict)  # end index -> end index
+    options: list = field(default_factory=list)  # [(straightness, pairing)] best first
+    end_pos: list = field(default_factory=list)  # first trimmed pixel of each branch
+    core_top: float = float("nan")  # 90th pct rope-top height in the core (m)
+    looks_crossing: bool = True
+    visits: int = 0
+
+    @property
+    def is_crossing(self) -> bool:
+        return len(self.ends) >= 4 and (len(self.ends) != 4 or self.looks_crossing)
+
+
+# ------------------------------------------------------------- utilities ----
+def _neighbors(skel: np.ndarray, r: int, c: int):
+    H, W = skel.shape
+    for dr, dc in _N8:
+        rr, cc = r + dr, c + dc
+        if 0 <= rr < H and 0 <= cc < W and skel[rr, cc]:
+            yield rr, cc
+
+
+def _build_graph(skel: np.ndarray):
+    """Pixel skeleton -> (node labels, node pixel lists, edges)."""
+    k = np.ones((3, 3), int)
+    k[1, 1] = 0
+    deg = ndi.convolve(skel.astype(int), k, mode="constant") * skel
+    node_mask = skel & (deg != 2)
+    labels, n_nodes = ndi.label(node_mask, structure=np.ones((3, 3)))
+    node_pix = [np.argwhere(labels == i + 1) for i in range(n_nodes)]
+    visited = np.zeros_like(skel, bool)
+    edges: list[_Edge] = []
+    for nid in range(n_nodes):
+        for p in node_pix[nid]:
+            p = tuple(p)
+            for q in _neighbors(skel, *p):
+                if node_mask[q] or visited[q]:
+                    continue
+                chain = [p, q]
+                visited[q] = True
+                prev, cur = p, q
+                end_node = None
+                while True:
+                    cands = [x for x in _neighbors(skel, *cur) if x != prev and not (x in chain[-3:])]
+                    nodes = [x for x in cands if node_mask[x]]
+                    if nodes:
+                        # Prefer a node pixel of a different cluster if two are adjacent.
+                        nodes.sort(key=lambda x: labels[x] == nid + 1 and len(chain) <= 2)
+                        chain.append(nodes[0])
+                        end_node = labels[nodes[0]] - 1
+                        break
+                    cands = [x for x in cands if not visited[x]]
+                    if not cands:
+                        break
+                    prev, cur = cur, cands[0]
+                    visited[cur] = True
+                    chain.append(cur)
+                if end_node is None:
+                    continue  # dangling (should not happen) -> ignore
+                edges.append(_Edge(nid, int(end_node), np.array(chain, int)))
+    # Pure cycles (skeleton loops with no node at all).
+    cycles_px = int((skel & ~node_mask & ~visited).sum())
+    return labels, node_pix, edges, cycles_px
+
+
+def _incident_count(n_nodes: int, edges: list[_Edge]) -> np.ndarray:
+    cnt = np.zeros(n_nodes, int)
+    for e in edges:
+        cnt[e.a] += 1
+        cnt[e.b] += 1
+    return cnt
+
+
+def _prune_spurs(skel: np.ndarray, spur_len: float, max_iter: int = 6):
+    skel = skel.copy()
+    for _ in range(max_iter):
+        labels, node_pix, edges, cyc = _build_graph(skel)
+        cnt = _incident_count(len(node_pix), edges)
+        removed = False
+        for e in edges:
+            for term, other, chain in ((e.a, e.b, e.chain), (e.b, e.a, e.chain[::-1])):
+                if cnt[term] == 1 and cnt[other] >= 3 and e.length < spur_len:
+                    # remove chain pixels except the junction-side node pixel
+                    for r, c in chain[:-1]:
+                        skel[r, c] = False
+                    for r, c in node_pix[term]:
+                        skel[r, c] = False
+                    cnt[term] = 0
+                    cnt[other] -= 1
+                    removed = True
+                    break
+        if not removed:
+            return skel, (labels, node_pix, edges, cyc)
+        skel = skeletonize(skel)
+    return skel, _build_graph(skel)
+
+
+def _remove_small(mask: np.ndarray, min_px: int) -> np.ndarray:
+    lab, n = ndi.label(mask, structure=np.ones((3, 3)))
+    if n == 0:
+        return mask
+    sizes = np.bincount(lab.ravel())
+    keep = sizes >= min_px
+    keep[0] = False
+    return keep[lab]
+
+
+def _fill_small_holes(mask: np.ndarray, max_px: int) -> np.ndarray:
+    lab, n = ndi.label(~mask)
+    if n == 0:
+        return mask
+    sizes = np.bincount(lab.ravel())
+    small = sizes <= max_px
+    small[0] = False
+    return mask | small[lab]
+
+
+def _hermite(p0, t0, p1, t1, n):
+    s = np.linspace(0, 1, n)[:, None]
+    return ((2 * s**3 - 3 * s**2 + 1) * p0 + (s**3 - 2 * s**2 + s) * t0
+            + (-2 * s**3 + 3 * s**2) * p1 + (s**3 - s**2) * t1)
+
+
+def _cumlen(p: np.ndarray) -> np.ndarray:
+    if len(p) < 2:
+        return np.zeros(len(p))
+    return np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(p, axis=0), axis=1))])
+
+
+# ------------------------------------------------------------- perception ----
+class CameraPerception(Perception):
+    """Rope perception from one overhead RGB-D frame (no ground truth used)."""
+
+    name = "camera"
+
+    def __init__(self, config: Optional[Config] = None, params: Optional[CameraPerceptionParams] = None):
+        self.config = config or Config()
+        self.p = params or CameraPerceptionParams()
+        self.last_debug: dict = {}
+
+    # ---------------------------------------------------------- public ----
+    def perceive(self, frame: SensorFrame) -> Observation:
+        self.last_debug = {}
+        try:
+            return self._perceive(frame)
+        except _TraceFailure as exc:
+            return self._invalid(str(exc))
+
+    # --------------------------------------------------------- helpers ----
+    def _invalid(self, reason: str, centerline: Optional[np.ndarray] = None) -> Observation:
+        c = centerline if centerline is not None and len(centerline) >= 2 else np.zeros((2, 3))
+        return Observation(diagram=planar_diagram(c), source="camera", valid=False, notes=reason)
+
+    def _table_and_heights(self, frame: SensorFrame, color: np.ndarray):
+        cam = frame.camera
+        H, W = frame.depth.shape
+        depth = frame.depth.astype(np.float64)
+        ok = np.isfinite(depth) & (depth > 0)
+        vv, uu = np.mgrid[0:H, 0:W]
+        uv = np.stack([uu.ravel(), vv.ravel()], 1)
+        pts = cam.unproject(uv, np.where(ok, depth, 1.0).ravel()).reshape(H, W, 3)
+        # Robust plane z = a x + b y + c on non-rope pixels (subsampled).
+        sel = ok & ~ndi.binary_dilation(color, iterations=4)
+        idx = np.argwhere(sel[::4, ::4]) * 4
+        P = pts[idx[:, 0], idx[:, 1]]
+        coef = np.array([0.0, 0.0, float(np.median(P[:, 2])) if len(P) else 0.0])
+        inl = np.ones(len(P), bool)
+        for thr in (0.01, 0.004, 0.003):
+            if inl.sum() < 50:
+                break
+            A = np.c_[P[inl, 0], P[inl, 1], np.ones(inl.sum())]
+            coef, *_ = np.linalg.lstsq(A, P[inl, 2], rcond=None)
+            res = P[:, 2] - (coef[0] * P[:, 0] + coef[1] * P[:, 1] + coef[2])
+            inl = np.abs(res) < thr
+        plane = coef[0] * pts[..., 0] + coef[1] * pts[..., 1] + coef[2]
+        height = np.where(ok, pts[..., 2] - plane, np.nan)
+        return height, ok, coef
+
+    def _mask(self, frame: SensorFrame):
+        p = self.p
+        rgb = frame.rgb.astype(np.float64)
+        rgb = ndi.uniform_filter(rgb, size=(3, 3, 1))  # mild denoise
+        mx_rg = np.maximum(rgb[..., 0], rgb[..., 1])
+        diff = rgb[..., 2] - mx_rg
+        ratio = diff / (rgb.max(axis=2) + 1.0)
+        color = (ratio > p.blue_ratio) & (diff > p.blue_min_diff)
+        height, ok, plane = self._table_and_heights(frame, color)
+        h = np.nan_to_num(height, nan=0.0)
+        hmed = ndi.median_filter(h, size=3)
+        # Missing depth: trust color there.
+        height_ok = (~ok) | ((hmed > p.min_height) & (hmed < p.max_height))
+        mask = color & height_ok
+        mask = ndi.binary_opening(mask, structure=disk(1))
+        mask = ndi.binary_closing(mask, structure=disk(1))
+        mask = _fill_small_holes(mask, 12)
+        mask = _remove_small(mask, p.min_component_px)
+        return mask, height, ok, plane
+
+    def _perceive(self, frame: SensorFrame) -> Observation:
+        p = self.p
+        r = self.config.rope.radius
+        cam: CameraModel = frame.camera
+        mask, height, depth_ok, plane = self._mask(frame)
+        self.last_debug["mask"] = mask
+        if mask.sum() < p.min_component_px:
+            raise _TraceFailure("no rope pixels found")
+        table_depth = float(np.median(frame.depth[depth_ok & ~mask])) if (depth_ok & ~mask).any() \
+            else self.config.camera.height
+        w = cam.fy * self.config.rope.diameter / max(table_depth - r, 1e-3)  # rope width px
+        self.last_debug["width_px"] = w
+        self._m_per_px = table_depth / cam.fy
+
+        # Skeleton: smooth the mask a little first to reduce spurs.
+        sm = ndi.gaussian_filter(mask.astype(float), 1.0) > 0.5
+        skel = skeletonize(sm)
+        skel, (labels, node_pix, edges, cyc) = _prune_spurs(skel, p.spur_factor * w)
+        # Drop tiny isolated skeleton pieces.
+        edges = self._drop_tiny_components(node_pix, edges, 2.0 * w)
+        self.last_debug["skeleton"] = skel
+        if cyc > 3 * w:
+            raise _TraceFailure(f"closed skeleton loop without endpoints ({cyc} px)")
+        if not edges:
+            raise _TraceFailure("empty skeleton")
+
+        regions, node_region = self._regions(node_pix, edges, w)
+        self._pair_regions(regions, edges, w, height)
+        segments, problems, alt = self._search_trace(regions, node_region, edges, w)
+        self.last_debug["regions"] = regions
+        self.last_debug["edges"] = edges
+        if segments is None:
+            raise _TraceFailure("; ".join(problems))
+
+        # Path pixels (row, col floats) with per-sample region tags.
+        px = np.vstack([s["px"] for s in segments])
+        tag = np.concatenate([np.full(len(s["px"]), -1 if s["region"] is None else s["region"])
+                              for s in segments])
+        keep = np.r_[True, np.linalg.norm(np.diff(px, axis=0), axis=1) > 1e-6]
+        px, tag = px[keep], tag[keep]
+        if len(px) < 5:
+            raise _TraceFailure("traced path too short")
+
+        centerline, ou_notes = self._lift(px, tag, regions, height, plane, cam, w, r)
+        L = arc_length(centerline)[-1]
+        Lrope = self.config.rope.length
+        if abs(L - Lrope) > p.length_tolerance * Lrope:
+            problems.append(f"path length {L:.3f} m vs rope {Lrope:.3f} m")
+        n_cross_regions = sum(1 for R in regions if R.is_crossing)
+        diag = planar_diagram(centerline)
+        notes = ([f"non-greedy pairing (rank {alt})"] if alt else []) + [f"regions={n_cross_regions}", f"crossings={len(diag.crossings)}", f"length={L:.3f}"] + ou_notes
+        self.last_debug.update(path_px=px, tag=tag, centerline=centerline)
+        if problems:
+            return Observation(diagram=diag, source="camera", valid=False, notes="; ".join(problems + notes))
+        if len(diag.crossings) != n_cross_regions:
+            notes.append(f"warning: diagram has {len(diag.crossings)} crossings, image had {n_cross_regions}")
+        return Observation(diagram=diag, source="camera", valid=True, notes="; ".join(notes))
+
+    # ------------------------------------------------------- graph steps ----
+    @staticmethod
+    def _drop_tiny_components(node_pix, edges, min_len):
+        # union-find over nodes
+        parent = list(range(len(node_pix)))
+
+        def find(x):
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        for e in edges:
+            parent[find(e.a)] = find(e.b)
+        tot: dict = {}
+        for e in edges:
+            tot[find(e.a)] = tot.get(find(e.a), 0.0) + e.length
+        return [e for e in edges if tot[find(e.a)] >= min_len]
+
+    def _regions(self, node_pix, edges, w):
+        p = self.p
+        n = len(node_pix)
+        cnt = _incident_count(n, edges)
+        parent = list(range(n))
+
+        def find(x):
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        ext = {i: int(cnt[i]) for i in range(n)}
+        internal = set()
+        order = sorted(range(len(edges)), key=lambda i: edges[i].length)
+        for ei in order:
+            e = edges[ei]
+            if e.a == e.b or cnt[e.a] < 3 or cnt[e.b] < 3:
+                continue
+            ra, rb = find(e.a), find(e.b)
+            if ra == rb:
+                continue
+            new_ext = ext[ra] + ext[rb] - 2
+            lim = p.merge_factor * w
+            if ext[ra] == 3 and ext[rb] == 3:
+                lim = p.merge_t_factor * w
+            if e.length <= lim and new_ext <= 4:
+                parent[ra] = rb
+                ext[rb] = new_ext
+                internal.add(ei)
+        groups: dict = {}
+        for i in range(n):
+            if cnt[i] >= 2:
+                groups.setdefault(find(i), []).append(i)
+        regions = []
+        node_region = {}
+        for g, nodes in groups.items():
+            pix = [node_pix[i] for i in nodes]
+            for ei in internal:
+                if find(edges[ei].a) == g:
+                    pix.append(edges[ei].chain)
+            pix = np.vstack(pix)
+            R = _Region(nodes=nodes, pixels=pix, center=pix.mean(0))
+            for i in nodes:
+                node_region[i] = len(regions)
+            regions.append(R)
+        for ei, e in enumerate(edges):
+            if ei in internal:
+                continue
+            for side, nid in ((0, e.a), (1, e.b)):
+                if nid in node_region:
+                    regions[node_region[nid]].ends.append((ei, side))
+        self._internal = internal
+        return regions, node_region
+
+    def _outward_chain(self, R: _Region, e: _Edge, side: int) -> np.ndarray:
+        """Edge pixels ordered from the region outward, trimmed near the region core."""
+        ch = e.chain if side == 0 else e.chain[::-1]
+        d = np.min(np.linalg.norm(ch[:, None, :] - R.pixels[None, :, :], axis=2), axis=1)
+        trim = self.p.trim_factor * self._w
+        first = int(np.argmax(d >= trim)) if np.any(d >= trim) else len(ch) - 1
+        return ch[first:].astype(float)
+
+    def _edge_px(self, regions, ei: int, side: int) -> np.ndarray:
+        """Pixels of edge `ei` ordered starting at `side`, trimmed near region cores."""
+        e = self._edges[ei]
+        full = (e.chain if side == 0 else e.chain[::-1]).astype(float)
+        trim = self.p.trim_factor * self._w
+        keep = np.ones(len(full), bool)
+        for sd, pos in ((side, 0), (1 - side, len(full) - 1)):
+            if (ei, sd) in self._end_ids:
+                R = regions[self._end_ids[(ei, sd)][0]]
+                d = np.min(np.linalg.norm(full[:, None, :] - R.pixels[None, :, :], axis=2), axis=1)
+                near = d < trim
+                # only trim the contiguous run touching this end
+                if pos == 0:
+                    k = int(np.argmax(~near)) if np.any(~near) else len(full)
+                    keep[:k] = False
+                else:
+                    k = int(np.argmax(~near[::-1])) if np.any(~near) else len(full)
+                    keep[len(full) - k:] = False
+        if not keep.any():
+            mid = len(full) // 2
+            keep[mid] = True
+        return full[keep]
+
+    def _pair_regions(self, regions, edges, w, height):
+        self._w = w
+        p = self.p
+        d_rope = self.config.rope.diameter
+        H, W = height.shape
+        for R in regions:
+            R.dirs, R.end_pos = [], []
+            for ei, side in R.ends:
+                ch = self._outward_chain(R, edges[ei], side)
+                cl = _cumlen(ch)
+                if len(ch) >= 2 and cl[-1] >= 3:
+                    i1 = int(np.searchsorted(cl, min(p.dir_len_px, cl[-1])))
+                    i1 = min(max(i1, 1), len(ch) - 1)
+                    d = ch[i1] - ch[0]
+                else:
+                    full = edges[ei].chain if side == 0 else edges[ei].chain[::-1]
+                    d = full[-1] - R.center
+                nrm = np.linalg.norm(d)
+                R.dirs.append(d / nrm if nrm > 0 else np.array([1.0, 0.0]))
+                R.end_pos.append(ch[0] if len(ch) else R.center)
+            # Height evidence: a crossing shows a rope top ~2 diameters high in the core.
+            rr = np.clip(R.pixels[:, 0], 0, H - 1)
+            cc = np.clip(R.pixels[:, 1], 0, W - 1)
+            core = np.zeros((H, W), bool)
+            core[rr, cc] = True
+            core = ndi.binary_dilation(core, iterations=max(int(round(w / 2)), 1))
+            hv = height[core]
+            hv = hv[np.isfinite(hv)]
+            R.core_top = float(np.percentile(hv, 90)) if len(hv) else np.nan
+            R.looks_crossing = bool(np.isfinite(R.core_top) and R.core_top > 1.5 * d_rope)
+            R.options = self._best_matching(R)
+            R.pairing = R.options[0][1] if R.options else {}
+
+    @staticmethod
+    def _best_matching(R: _Region) -> dict:
+        m = len(R.ends)
+        if m < 2:
+            return []
+        D = np.array(R.dirs)
+        Wt = -(D @ D.T)  # 1 when straight through
+        options = []
+        idx = list(range(m))
+        leave_out = [None] if m % 2 == 0 else idx
+
+        def matchings(items):
+            if not items:
+                yield []
+                return
+            a = items[0]
+            for k in range(1, len(items)):
+                b = items[k]
+                rest = items[1:k] + items[k + 1:]
+                for mm in matchings(rest):
+                    yield [(a, b)] + mm
+
+        for lo in leave_out:
+            items = [i for i in idx if i != lo]
+            for mm in matchings(items):
+                score = 0.0
+                bad = False
+                for a, b in mm:
+                    if R.ends[a][0] == R.ends[b][0]:
+                        bad = True  # both ends of one edge -> closed cycle
+                    score += Wt[a, b]
+                if bad:
+                    continue
+                pairing = {}
+                for a, b in mm:
+                    pairing[a] = b
+                    pairing[b] = a
+                if m == 4:
+                    # Branch attachment points in cyclic order around the center: a
+                    # crossing pairs opposite branches, two touching strands pair
+                    # neighbours. The height in the core says which one it is.
+                    ang = [np.arctan2(*(R.end_pos[i] - R.center)) for i in range(4)]
+                    order = list(np.argsort(ang))
+                    opposite = pairing[order[0]] == order[2]
+                    if opposite == R.looks_crossing:
+                        score += 2.0
+                options.append((score, pairing))
+        options.sort(key=lambda x: -x[0])
+        return options
+
+    def _check(self, regions, edges, segments) -> list:
+        problems = []
+        for i, R in enumerate(regions):
+            if R.is_crossing and len(R.ends) == 4 and R.visits != 2:
+                problems.append(f"crossing region {i} visited {R.visits}x")
+        used = {sg["edge"] for sg in segments if sg["edge"] is not None}
+        unused_len = sum(e.length for i, e in enumerate(edges) if i not in used and i not in self._internal)
+        if unused_len > 3 * self._w:
+            problems.append(f"{unused_len:.0f} px of skeleton not on the traced path")
+        return problems
+
+    def _search_trace(self, regions, node_region, edges, w, max_combos: int = 400):
+        """Try branch pairings, best total straightness first, until the trace is a
+        single path that covers the skeleton and crosses every region twice."""
+        opts = [R.options[:3] if R.options else [(0.0, {})] for R in regions]
+        combos = list(itertools.islice(itertools.product(*[range(len(o)) for o in opts]), 20000))
+        combos.sort(key=lambda c: -sum(opts[i][k][0] for i, k in enumerate(c)))
+        first = None
+        for rank, combo in enumerate(combos[:max_combos]):
+            for i, k in enumerate(combo):
+                regions[i].pairing = opts[i][k][1]
+            try:
+                segments = self._trace(regions, node_region, edges, w)
+            except _TraceFailure as exc:
+                if first is None:
+                    first = (None, [str(exc)])
+                continue
+            problems = self._check(regions, edges, segments)
+            if not problems:
+                return segments, [], rank
+            if first is None or first[0] is None:
+                first = (segments, problems, combo)
+        if first is None:
+            return None, ["no pairing produced a path"], 0
+        if first[0] is not None:
+            for i, k in enumerate(first[2]):
+                regions[i].pairing = opts[i][k][1]
+            segments = self._trace(regions, node_region, edges, w)
+            return segments, self._check(regions, edges, segments), 0
+        return None, first[1], 0
+
+    def _trace(self, regions, node_region, edges, w):
+        """Walk the rope from a terminal end to the other; returns path segments."""
+        internal = self._internal
+        self._bridges = {}
+        self._edges = edges
+        self._end_ids = {}
+        for ri, R in enumerate(regions):
+            for k, end in enumerate(R.ends):
+                self._end_ids[end] = (ri, k)
+        # Terminals: endpoint nodes (degree 1) and unpaired region ends.
+        cnt = _incident_count(max([max(e.a, e.b) for e in edges]) + 1, edges)
+        terminals = []  # (edge_id, side) with that side at a terminal
+        for ei, e in enumerate(edges):
+            if ei in internal:
+                continue
+            for side, nid in ((0, e.a), (1, e.b)):
+                if nid not in node_region and cnt[nid] == 1:
+                    terminals.append((ei, side))
+        for ri, R in enumerate(regions):
+            for k in range(len(R.ends)):
+                if k not in R.pairing:
+                    terminals.append(R.ends[k])
+        if len(terminals) > 2:
+            terminals = self._bridge_gaps(terminals, edges, regions, node_region, w)
+        if len(terminals) != 2:
+            raise _TraceFailure(f"expected 2 rope ends, found {len(terminals)}")
+
+        # Choose the start terminal: arbitrary but deterministic (top-most first pixel).
+        def term_px(t):
+            e = edges[t[0]]
+            return e.chain[0] if t[1] == 0 else e.chain[-1]
+
+        terminals.sort(key=lambda t: (term_px(t)[0], term_px(t)[1]))
+        cur = terminals[0]
+        segments = []
+        seen_edges = set()
+        for R in regions:
+            R.visits = 0
+        max_steps = 4 * len(edges) + 10
+        for _ in range(max_steps):
+            ei, side = cur
+            if ei in seen_edges:
+                raise _TraceFailure("path revisits a skeleton edge (loop)")
+            seen_edges.add(ei)
+            e = edges[ei]
+            far = (ei, 1 - side)
+            ch = self._edge_px(regions, ei, side)
+            segments.append({"px": ch, "edge": ei, "region": None})
+            if far in self._bridges:
+                nxt = self._bridges[far]
+                a = ch[-1]
+                e2 = edges[nxt[0]]
+                b = (e2.chain[0] if nxt[1] == 0 else e2.chain[-1]).astype(float)
+                gap = np.linalg.norm(b - a)
+                n = max(int(gap), 2)
+                segments.append({"px": np.linspace(a, b, n)[1:-1], "edge": None, "region": None})
+                cur = nxt
+                continue
+            if far not in self._end_ids:
+                break  # reached an endpoint
+            ri, k = self._end_ids[far]
+            R = regions[ri]
+            if k not in R.pairing:
+                break  # rope end inside a junction region
+            k2 = R.pairing[k]
+            R.visits += 1
+            nxt = R.ends[k2]
+            # Bridge through the region with a Hermite curve.
+            a = ch[-1]
+            d_in = -R.dirs[k]
+            b = self._edge_px(regions, nxt[0], nxt[1])[0]
+            d_out = R.dirs[k2]
+            gap = np.linalg.norm(b - a)
+            n = max(int(gap * 1.5), 3)
+            # Crossing regions: (nearly) straight chords, so that two passes paired
+            # with opposite branches always intersect; elsewhere a smooth Hermite.
+            tscale = 0.3 * gap if R.is_crossing else gap
+            br = _hermite(a, d_in * tscale, b, d_out * tscale, n)[1:-1]
+            segments.append({"px": br, "edge": None, "region": ri if R.is_crossing else None})
+            cur = nxt
+        else:
+            raise _TraceFailure("tracing did not terminate")
+        return segments
+
+    def _bridge_gaps(self, terminals, edges, regions, node_region, w):
+        """Join broken rope pieces: pair terminals that are close and face each other."""
+        self._bridges = {}
+        pts, dirs = [], []
+        for ei, side in terminals:
+            e = edges[ei]
+            ch = e.chain if side == 1 else e.chain[::-1]  # ordered toward the terminal
+            ch = ch.astype(float)
+            cl = _cumlen(ch[::-1])
+            j = int(np.searchsorted(cl, min(self.p.dir_len_px, cl[-1]))) if len(ch) > 1 else 0
+            d = ch[-1] - ch[::-1][min(j, len(ch) - 1)]
+            nrm = np.linalg.norm(d)
+            pts.append(ch[-1])
+            dirs.append(d / nrm if nrm > 0 else np.zeros(2))
+        cand = []
+        for i, j in itertools.combinations(range(len(terminals)), 2):
+            if terminals[i][0] == terminals[j][0]:
+                continue
+            v = pts[j] - pts[i]
+            dist = np.linalg.norm(v)
+            if dist > self.p.max_bridge_factor * w or dist == 0:
+                continue
+            u = v / dist
+            align = 0.5 * (dirs[i] @ u - dirs[j] @ u)
+            if align > 0.5:
+                cand.append((dist * (2 - align), i, j))
+        used = set()
+        for _, i, j in sorted(cand):
+            if i in used or j in used:
+                continue
+            used |= {i, j}
+            self._bridges[terminals[i]] = terminals[j]
+            self._bridges[terminals[j]] = terminals[i]
+        return [t for k, t in enumerate(terminals) if k not in used]
+
+    # ----------------------------------------------------------- heights ----
+    def _lift(self, px, tag, regions, height, plane, cam: CameraModel, w, r):
+        p = self.p
+        H, W = height.shape
+        rows = np.clip(np.round(px[:, 0]).astype(int), 1, H - 2)
+        cols = np.clip(np.round(px[:, 1]).astype(int), 1, W - 2)
+        # Rope-top height: robust local max-ish (75th percentile of a 3x3 window).
+        win = np.stack([height[rows + dr, cols + dc] for dr in (-1, 0, 1) for dc in (-1, 0, 1)], 1)
+        top = np.nanpercentile(np.where(np.isfinite(win), win, np.nan), 75, axis=1)
+        top = np.where(np.isfinite(top), top, 2 * r)
+        top = ndi.median_filter(top, size=5, mode="nearest")
+        zc = np.clip(top - r, r, None)
+        s_px = _cumlen(px)
+        notes = []
+        # Over / under per crossing region.
+        for ri, R in enumerate(regions):
+            if not R.is_crossing:
+                continue
+            idx = np.where(tag == ri)[0]
+            if len(idx) == 0:
+                continue
+            # split region-tagged samples into passes (contiguous runs)
+            runs = np.split(idx, np.where(np.diff(idx) > 1)[0] + 1)
+            if len(runs) != 2:
+                notes.append(f"region {ri}: {len(runs)} passes")
+                continue
+            passes = []
+            for run in runs:
+                mid = run[len(run) // 2]
+                # extend the pass along the path to +-ou_outer*w px of arc length
+                sel = np.where(np.abs(s_px - s_px[mid]) <= p.ou_outer_factor * w)[0]
+                passes.append(sel)
+            scores = []
+            for k in range(2):
+                own, other = passes[k], passes[1 - k]
+                dmin = np.min(np.linalg.norm(px[own][:, None] - px[other][None], axis=2), axis=1)
+                good = dmin > p.ou_inner_factor * w
+                hv = top[own][good]
+                # weight samples close to the other strand more
+                wts = np.exp(-dmin[good] / (1.5 * w))
+                scores.append(float(np.sum(hv * wts) / np.sum(wts)) if len(hv) else np.nan)
+            if np.all(np.isfinite(scores)):
+                over = int(np.argmax(scores))
+            else:
+                over = 0 if np.isfinite(scores[0]) else 1
+            notes.append(f"x{ri}:dz={1000 * abs(scores[0] - scores[1]):.1f}mm" if np.all(np.isfinite(scores))
+                         else f"x{ri}:ou-uncertain")
+            center = R.center
+            dc = np.linalg.norm(px - center, axis=1) * self._m_per_px
+            for k in range(2):
+                sel = passes[k]
+                near = sel[dc[sel] <= p.under_radius]
+                if k == over:
+                    zc[near] = np.maximum(zc[near], 2.2 * r)
+                else:
+                    zc[near] = r
+        # xy: intersect each pixel ray with the plane at the centerline height.
+        uv = np.stack([px[:, 1], px[:, 0]], 1)
+        pts = self._ray_plane(cam, uv, zc, plane)
+        # Light smoothing, then resample to the output spacing.
+        s = arc_length(pts)
+        if s[-1] <= 0:
+            raise _TraceFailure("degenerate path")
+        ds = 0.001
+        u = np.arange(0.0, s[-1] + 1e-9, ds)
+        dense = np.stack([np.interp(u, s, pts[:, k]) for k in range(3)], 1)
+        sig = p.smooth_sigma / ds
+        dense[:, :2] = gaussian_filter1d(dense[:, :2], sig, axis=0, mode="nearest")
+        # keep the ends where they were (nearest-mode smoothing pulls them in slightly)
+        s2 = arc_length(dense)
+        n = max(int(round(s2[-1] / p.spacing)), 1) + 1
+        u2 = np.linspace(0, s2[-1], n)
+        out = np.stack([np.interp(u2, s2, dense[:, k]) for k in range(3)], 1)
+        return out, notes
+
+    @staticmethod
+    def _ray_plane(cam: CameraModel, uv: np.ndarray, zc: np.ndarray, plane) -> np.ndarray:
+        """Points on the pixel rays at height zc above the fitted table plane."""
+        x = (uv[:, 0] - cam.cx) / cam.fx
+        y = (uv[:, 1] - cam.cy) / cam.fy
+        dirs = np.stack([x, y, np.ones_like(x)], 1) @ cam.R_wc.T
+        o = cam.t_wc
+        a, b, c = plane
+        # z(λ) = o_z + λ d_z ; want z = a x + b y + c + zc
+        num = a * o[0] + b * o[1] + c + zc - o[2]
+        den = dirs[:, 2] - a * dirs[:, 0] - b * dirs[:, 1]
+        lam = num / den
+        return o + lam[:, None] * dirs
+
+
+class _TraceFailure(Exception):
+    pass
