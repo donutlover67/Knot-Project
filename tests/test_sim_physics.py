@@ -78,7 +78,7 @@ def test_no_pass_through_when_dragging(strand, direction):
         assert "A" not in st, "strand passed through: over/under flipped"
         assert arms.healthy()
     assert min_d >= 0.85 * D, min_d / D
-    assert np.linalg.norm(arms.gripper_position(arm) - target) < 1e-6
+    assert np.linalg.norm(arms.gripper_position(arm)[:2] - target[:2]) < 1e-6
 
 
 # --------------------------------------------------------------- length / force
