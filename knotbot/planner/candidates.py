@@ -233,10 +233,10 @@ def assign_arms(ws: WorkspaceConfig, grasp_xy, direction, desired: float, anchor
             continue
         base = np.asarray(ws.arm_bases[pull_arm], dtype=float)
         side = float(np.dot(unit(base - grasp_xy), direction))
-        options.append((round(dist, 4), side, pull_arm))
+        options.append((dist, side, pull_arm))
     if not options:
         return None
-    options.sort(key=lambda o: (-o[0], -o[1]))
+    options.sort(key=lambda o: (-round(o[0], 4), -o[1]))
     dist, _, pull_arm = options[0]
     return pull_arm, (1 - pull_arm) if anchor_xy is not None else None, dist
 

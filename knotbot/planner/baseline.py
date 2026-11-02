@@ -21,6 +21,11 @@ it survives the rope moving a little and a flipped centerline orientation.
 Anchored and unanchored variants of a blocked pull are both blocked. Blocks
 expire after `block_ttl` executed moves.
 
+After two FORCE_LIMIT / SLIP results in a row of non-loosen moves, the
+"loosen" moves (open the loop outward from the knot centroid) are ranked first
+for one move: repeated force stops suggest the knot is cinching rather than
+sliding. Any loosen attempt resets the count, so tuck moves come back next.
+
 The planner never uses force data itself: the same planner runs with and
 without force feedback; only the pull controller differs.
 """
@@ -67,6 +72,7 @@ def _progress_summary(d: Diagram) -> tuple[int, float]:
 
 class BaselinePlanner:
     name = "baseline"
+    loosen_after_failures = 2
 
     def __init__(self, config: Config, params: Optional[PlannerParams] = None):
         self.config = config
@@ -114,8 +120,12 @@ class BaselinePlanner:
         self.blocks = [b for b in self.blocks if n - b.created_at < self.params.block_ttl]
 
     # ----------------------------------------------------------- propose ----
-    def candidates(self, obs: Observation) -> list[Candidate]:
-        """All candidates for this observation, ranked, blocks NOT applied."""
+    def candidates(self, obs: Observation, recent_tension_failures: int = 0) -> list[Candidate]:
+        """All candidates for this observation, ranked, blocks NOT applied.
+
+        After `loosen_after_failures` (2) force stops / slips in a row the knot
+        is probably cinching, so the loosen moves are ranked first.
+        """
         d = obs.diagram
         n = len(d.crossings)
         if n == 0:
@@ -123,7 +133,11 @@ class BaselinePlanner:
         cfg, p = self.config, self.params
         cands = undo_tuck_candidates(d, cfg, p)
         if is_knot_pattern(d):
-            cands += loosen_candidates(d, cfg, p)
+            loosen = loosen_candidates(d, cfg, p)
+            if recent_tension_failures >= self.loosen_after_failures:
+                for c in loosen:
+                    c.cost -= 10.0
+            cands += loosen
         else:
             # Not an overhand pattern: straightening is safe and fast for 1-2
             # crossings; with more crossings it may cinch a misread knot, so it
@@ -139,6 +153,13 @@ class BaselinePlanner:
             self.last_candidates = []
             return []
         self._last_summary = summary
-        cands = [c for c in self.candidates(obs) if not self.is_blocked(c.move)]
+        fails = 0
+        for r in reversed(history):
+            if r.status == MoveStatus.UNREACHABLE:
+                continue
+            if r.status not in (MoveStatus.FORCE_LIMIT, MoveStatus.SLIP) or move_kind(r.move) == "loosen":
+                break  # a loosen attempt (any outcome) resets the count: back to tuck moves
+            fails += 1
+        cands = [c for c in self.candidates(obs, fails) if not self.is_blocked(c.move)]
         self.last_candidates = cands[: self.params.max_candidates]
         return [c.move for c in self.last_candidates]
