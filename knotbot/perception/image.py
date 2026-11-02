@@ -51,7 +51,7 @@ class CameraPerceptionParams:
     min_component_px: int = 120
     spur_factor: float = 1.3  # spurs shorter than spur_factor * rope width (px) are pruned
     merge_factor: float = 1.8  # junctions joined by an edge shorter than this * width merge
-    merge_t_factor: float = 5.0  # ... two T junctions (3 branches each) merge up to this
+    merge_t_factor: float = 8.0  # ... two T junctions (3 branches each) merge up to this
     dir_skip_factor: float = 0.9  # skip this * width px next to a junction for direction
     dir_len_px: float = 14.0  # length over which branch direction is estimated
     trim_factor: float = 0.9  # trim branches this * width px away from junction pixels
@@ -61,7 +61,8 @@ class CameraPerceptionParams:
     smooth_sigma: float = 0.003  # m, smoothing of the traced path before resampling
     spacing: float = 0.01  # m, output point spacing
     length_tolerance: float = 0.25  # relative path length error for valid
-    max_bridge_factor: float = 4.0  # join broken pieces whose ends are within this * width
+    max_bridge_factor: float = 4.0
+    valley_depth: float = 0.0025  # m, contact line between touching strands  # join broken pieces whose ends are within this * width
 
 
 # ------------------------------------------------------------- graph types ----
@@ -282,6 +283,25 @@ class CameraPerception(Perception):
         mask = _remove_small(mask, p.min_component_px)
         return mask, height, ok, plane
 
+    def _valleys(self, height: np.ndarray, mask: np.ndarray, w: float) -> np.ndarray:
+        """Mask pixels lower than the rope on BOTH sides (the contact line between two
+        touching strands). Rope edges (table on one side) and the under strand next to
+        an over strand (table on the far side) are not valleys."""
+        p = self.p
+        h = np.where(np.isfinite(height), height, 0.0)
+        h = np.where(mask, h, 0.0)
+        hs = ndi.gaussian_filter(h, 1.0)
+        k = max(int(round(0.45 * w)), 2)
+        out = np.zeros_like(mask)
+        H, W = h.shape
+        pad = np.pad(hs, k, mode="edge")
+        for dr, dc in ((0, 1), (1, 0), (1, 1), (1, -1)):
+            a = pad[k + dr * k: k + dr * k + H, k + dc * k: k + dc * k + W]
+            b = pad[k - dr * k: k - dr * k + H, k - dc * k: k - dc * k + W]
+            out |= hs < np.minimum(a, b) - p.valley_depth
+        out &= mask
+        return ndi.binary_dilation(out, structure=np.ones((2, 2), bool)) & mask
+
     def _perceive(self, frame: SensorFrame) -> Observation:
         p = self.p
         r = self.config.rope.radius
@@ -298,6 +318,11 @@ class CameraPerception(Perception):
 
         # Skeleton: smooth the mask a little first to reduce spurs.
         sm = ndi.gaussian_filter(mask.astype(float), 1.0) > 0.5
+        # Split strands that lie side by side: the height map has a valley between them.
+        valley = self._valleys(height, sm, w)
+        self.last_debug["valley"] = valley
+        sm = sm & ~valley
+        sm = _remove_small(sm, max(int(w * w), 10))
         skel = skeletonize(sm)
         skel, (labels, node_pix, edges, cyc) = _prune_spurs(skel, p.spur_factor * w)
         # Drop tiny isolated skeleton pieces.
@@ -373,22 +398,61 @@ class CameraPerception(Perception):
 
         ext = {i: int(cnt[i]) for i in range(n)}
         internal = set()
+
+        def merge(ei):
+            e = edges[ei]
+            ra, rb = find(e.a), find(e.b)
+            parent[ra] = rb
+            ext[rb] = ext[ra] + ext[rb] - 2
+            internal.add(ei)
+
+        # 1. Junctions joined by a very short edge are one junction (if <= 4 branches).
         order = sorted(range(len(edges)), key=lambda i: edges[i].length)
         for ei in order:
             e = edges[ei]
             if e.a == e.b or cnt[e.a] < 3 or cnt[e.b] < 3:
                 continue
             ra, rb = find(e.a), find(e.b)
-            if ra == rb:
+            if ra != rb and e.length <= p.merge_factor * w and ext[ra] + ext[rb] - 2 <= 4:
+                merge(ei)
+        # 2. Remaining T junctions (3 branches) are halves of X crossings that the
+        #    skeleton split apart (shallow crossing angle), unless they are a rope end
+        #    touching another strand. The rope has 2 ends, so pair up T's joined by an
+        #    edge: as many pairs as possible, then shortest total edge length.
+        n_end = sum(1 for i in range(n) if cnt[i] == 1)
+        cands = []
+        for ei, e in enumerate(edges):
+            if ei in internal or e.a == e.b:
                 continue
-            new_ext = ext[ra] + ext[rb] - 2
-            lim = p.merge_factor * w
-            if ext[ra] == 3 and ext[rb] == 3:
-                lim = p.merge_t_factor * w
-            if e.length <= lim and new_ext <= 4:
-                parent[ra] = rb
-                ext[rb] = new_ext
-                internal.add(ei)
+            ra, rb = find(e.a), find(e.b)
+            if ra != rb and ext[ra] == 3 and ext[rb] == 3 and e.length <= p.merge_t_factor * w:
+                cands.append((ei, ra, rb, e.length))
+        best = ([], 0, 0.0)
+
+        def search(k, used, chosen, total):
+            nonlocal best
+            key = (len(chosen), -total)
+            if key > (len(best[0]), -best[2]):
+                best = (list(chosen), len(chosen), total)
+            for j in range(k, len(cands)):
+                ei, ra, rb, L = cands[j]
+                if ra in used or rb in used:
+                    continue
+                chosen.append(ei)
+                search(j + 1, used | {ra, rb}, chosen, total + L)
+                chosen.pop()
+
+        if len(cands) <= 16:
+            search(0, frozenset(), [], 0.0)
+        else:  # greedy fallback
+            used = set()
+            for ei, ra, rb, L in sorted(cands, key=lambda c: c[3]):
+                if ra not in used and rb not in used:
+                    best[0].append(ei)
+                    used |= {ra, rb}
+        _ = n_end  # (kept for future use: limit unmatched T's to 2 - n_end)
+        for ei in best[0]:
+            merge(ei)
         groups: dict = {}
         for i in range(n):
             if cnt[i] >= 2:

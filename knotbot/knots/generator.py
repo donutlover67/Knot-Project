@@ -55,10 +55,10 @@ MAX_TRIES = 200
 # Default sampling ranges (see KnotParams).
 LOOP_SIZE_RANGE = (0.08, 0.12)
 LOBE_SHAPE_RANGE = (1.9, 2.5)
-CUT_FRAC_RANGE = (0.35, 0.75)
-EYE_RANGE = (0.6, 1.3)
-STRETCH_RANGE = (0.8, 1.25)
-NOISE_RANGE = (0.0, 0.05)  # relative to loop size
+CUT_FRAC_RANGE = (0.5, 0.85)
+EYE_RANGE = (0.5, 1.05)
+STRETCH_RANGE = (0.85, 1.2)
+NOISE_RANGE = (0.0, 0.035)  # relative to loop size
 TAIL_SPLIT_RANGE = (0.3, 0.7)
 TAIL_SPREAD_RANGE = (np.deg2rad(35), np.deg2rad(110))  # tail heading vs. the exit bisector
 TAIL_BEND_RANGE = (np.deg2rad(-35), np.deg2rad(35))  # gentle extra heading change along a tail
@@ -157,7 +157,7 @@ def _diameter(xy: np.ndarray) -> float:
     return float(cdist(sub, sub).max())
 
 
-def _clear_opening(body: np.ndarray, d: float, res: float = 0.002) -> float:
+def _clear_opening(body: np.ndarray, d: float, res: float = 0.003) -> float:
     """Diameter of the largest circle that fits inside a face of the knot body
     between rope surfaces (centerline distance minus a radius on each side).
 
@@ -165,7 +165,7 @@ def _clear_opening(body: np.ndarray, d: float, res: float = 0.002) -> float:
     inside when its winding number is non-zero (the trefoil's central triangle
     has winding 2).
     """
-    poly = np.vstack([body[:: max(1, len(body) // 300)], body[:1]])
+    poly = np.vstack([body[:: max(1, len(body) // 150)], body[:1]])
     lo, hi = poly.min(axis=0), poly.max(axis=0)
     gx, gy = np.meshgrid(np.arange(lo[0], hi[0], res), np.arange(lo[1], hi[1], res))
     g = np.c_[gx.ravel(), gy.ravel()]
@@ -195,19 +195,24 @@ def _wrap(a):
 
 
 def _make_tail(start: np.ndarray, direction: np.ndarray, length: float, target_heading: float,
-               turn_length: float, bend: float, spacing: float) -> np.ndarray:
+               turn_length: float, bend: float, spacing: float, outward: float) -> np.ndarray:
     """Tail polyline from `start`, leaving tangentially along `direction`.
 
-    Over the first `turn_length` the heading eases (smooth step, zero curvature
-    at the joint) onto `target_heading`; along the whole tail it additionally
+    Over the first `turn_length` the heading eases (sine ease-out: the turn
+    starts right at the joint, where the cut lobe's arms still converge, and
+    ends with zero curvature) onto `target_heading`; along the whole tail it additionally
     drifts by `bend` (a gentle bow), so tails are never perfectly straight.
+    Headings are interpolated relative to `outward` (the exit bisector heading),
+    so the turn never sweeps through the inward direction.
     """
     n = max(int(np.ceil(length / spacing)), 2)
     sx = np.linspace(0.0, length, n + 1)
     h0 = np.arctan2(direction[1], direction[0])
     v = np.clip(sx / max(min(turn_length, length), 1e-6), 0, 1)
     u = sx / length
-    heading = h0 + _wrap(target_heading - h0) * (v**2 * (3 - 2 * v)) + bend * u**2
+    r0 = _wrap(h0 - outward)
+    r1 = _wrap(target_heading - outward)
+    heading = outward + r0 + (r1 - r0) * np.sin(0.5 * np.pi * v) + bend * u**2
     step = length / n
     d = np.c_[np.cos(heading[:-1]), np.sin(heading[:-1])] * step
     return start + np.vstack([[0.0, 0.0], np.cumsum(d, axis=0)])
@@ -287,9 +292,9 @@ def _finish(rng: np.random.Generator, body: np.ndarray, rope: RopeConfig, ws: Wo
     hb = np.arctan2(b[1], b[0])
     side = 1.0 if (b[0] * (body[0] - mid)[1] - b[1] * (body[0] - mid)[0]) > 0 else -1.0  # A left of b?
     tailA = _make_tail(body[0], dA, tA_len, hb + side * p.tail_spreads[0], p.tail_turn_lengths[0],
-                       side * p.tail_bends[0], spacing)
+                       side * p.tail_bends[0], spacing, hb)
     tailB = _make_tail(body[-1], dB, tB_len, hb - side * p.tail_spreads[1], p.tail_turn_lengths[1],
-                       -side * p.tail_bends[1], spacing)
+                       -side * p.tail_bends[1], spacing, hb)
     xy = np.vstack([tailA[::-1], body[1:-1], tailB])
     xy = _resample_xy(xy, spacing)
 
@@ -503,7 +508,16 @@ def _overhand_body(rng: np.random.Generator, p: KnotParams, rope: RopeConfig, sp
     if arc_length(xy)[-1] > min(MAX_BODY_LENGTH, MAX_BODY_FRACTION * rope.length):
         raise _Reject("knot body too long for the rope")
     xy = _resample_xy(xy, spacing)
+    _check_pass_spacing(xy, rope)
     return xy, xy.mean(axis=0)
+
+
+def _check_pass_spacing(xy: np.ndarray, rope: RopeConfig) -> None:
+    """Cheap early reject: successive passes must leave room for the ramps."""
+    passes, _, _ = _passes(xy)
+    s = np.array([ps for ps, _ in passes])
+    if len(s) > 1 and np.diff(s).min() < (PLATEAU + 0.5 + RAMP_MIN) * rope.diameter:
+        raise _Reject("passes too close along the rope")
 
 
 def generate_unknotted_loop(seed: int, rope: RopeConfig | None = None,
@@ -563,17 +577,26 @@ def generate_unknotted_loop(seed: int, rope: RopeConfig | None = None,
 
 
 def _curl_body(rng: np.random.Generator, p: KnotParams, spacing: float):
-    """One curl: prolate cycloid x = t - lam sin t, y = -lam cos t around t = 0."""
-    lam = 1.6 + 1.4 * (p.lobe_shape - LOBE_SHAPE_RANGE[0]) / (LOBE_SHAPE_RANGE[1] - LOBE_SHAPE_RANGE[0])
-    T = np.pi * (0.75 + 0.2 * p.cut_frac)
+    """One curl: prolate cycloid x = t - lam sin t, y = -lam cos t around t = 0.
+
+    It crosses itself once at +-t* (t* = lam sin t*). The curl (|t| < t*) is
+    scaled to 0.7 * loop_size across; the arms beyond the crossing lead to tails.
+    """
+    from scipy.optimize import brentq
+
+    k = (p.lobe_shape - LOBE_SHAPE_RANGE[0]) / (LOBE_SHAPE_RANGE[1] - LOBE_SHAPE_RANGE[0])
+    lam = 1.8 + 1.2 * k
+    ts = brentq(lambda x: x - lam * np.sin(x), 0.3, np.pi)
+    T = ts + 0.6 + 0.6 * p.cut_frac
     t = np.linspace(-T, T, 3000)
     xy = np.c_[t - lam * np.sin(t), -lam * np.cos(t)]
     if p.mirror:
         xy[:, 0] *= -1
-    xy *= 1.0 / _diameter(xy)
+    curl = np.abs(t) < ts
+    xy *= 1.0 / _diameter(xy[curl])
     u = (t + T) / (2 * T)
     xy = xy + _smooth_noise(rng, u, p.noise)
-    xy *= p.loop_size / _diameter(xy)
+    xy *= 0.7 * p.loop_size / _diameter(xy[curl])
     xy = _resample_xy(xy, spacing)
     return xy, xy.mean(axis=0)
 

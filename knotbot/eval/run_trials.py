@@ -52,6 +52,7 @@ class TrialSpec:
     overrides: dict = field(default_factory=dict)  # e.g. {"rope.friction_rope": 0.8}
     record_frames: bool = False  # keep top-view images per move (for visualization)
     max_moves: int | None = None
+    verify_pull_apart: bool = False  # after the episode, pull both ends apart (sim-only cross-check)
 
 
 def make_config(spec: TrialSpec) -> Config:
@@ -88,7 +89,10 @@ def _gt(arms) -> dict:
     from knotbot.topology.check import knot_report
 
     r = knot_report(arms.ground_truth_centerline())
-    return {"knotted": bool(r.knotted), "core": float(r.knot_core_length),
+    # Strict: a rope counts as knotted if EITHER closure (over-the-top or
+    # under-the-table) of the open curve is knotted.
+    knotted = bool(r.knotted) or tuple(r.alexander_under) != (1,)
+    return {"knotted": knotted, "knotted_over": bool(r.knotted), "core": float(r.knot_core_length),
             "crossings": int(r.n_crossings_raw), "type": r.knot_type, "ambiguous": bool(r.ambiguous)}
 
 
@@ -100,7 +104,7 @@ def run_trial(spec: TrialSpec) -> dict:
     from knotbot.perception.image import CameraPerception
     from knotbot.perception.oracle import OraclePerception
     from knotbot.planner.baseline import BaselinePlanner
-    from knotbot.topology.check import is_knotted
+    from knotbot.topology.check import knot_report
 
     t0 = time.time()
     cfg = make_config(spec)
@@ -121,7 +125,11 @@ def run_trial(spec: TrialSpec) -> dict:
         planner = BaselinePlanner(cfg)
 
         def is_done(obs) -> bool:
-            return bool(obs.valid) and not is_knotted(obs.centerline)
+            # The robot's own stop rule, on the PERCEIVED rope: both closures unknotted.
+            if not obs.valid:
+                return False
+            r = knot_report(obs.centerline)
+            return (not r.knotted) and tuple(r.alexander_under) == (1,)
 
         moves: list[dict] = []
         frames: list = []
@@ -182,6 +190,10 @@ def run_trial(spec: TrialSpec) -> dict:
             sim_time=float(arms.time),
             healthy=bool(arms.healthy()),
         )
+        if spec.verify_pull_apart and arms.healthy():
+            from knotbot.eval.verify import pull_apart
+
+            rec["pull_apart"] = pull_apart(arms.sim)
         if spec.record_frames:
             rec["_frames"] = frames
     except Exception as exc:  # record, don't hide
@@ -231,6 +243,7 @@ def main(argv=None) -> None:
     ap.add_argument("--limits", nargs="+", type=float, default=[5.0])
     ap.add_argument("--override", nargs="*", default=[], help="section.name=value, e.g. rope.friction_rope=0.8")
     ap.add_argument("--max-moves", type=int, default=None)
+    ap.add_argument("--verify", action="store_true", help="pull both ends apart after each episode")
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--out", required=True)
     args = ap.parse_args(argv)
@@ -247,7 +260,7 @@ def main(argv=None) -> None:
                 for lim in limits:
                     specs.append(TrialSpec(seed=seed, perception=p, force_feedback=(ff == "on"),
                                            force_limit=lim, overrides=dict(overrides),
-                                           max_moves=args.max_moves))
+                                           max_moves=args.max_moves, verify_pull_apart=args.verify))
     out = Path(args.out) / "trials.jsonl"
     meta = {"argv": sys.argv, "n_specs": len(specs), "started": time.strftime("%Y-%m-%d %H:%M:%S")}
     try:
