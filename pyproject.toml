@@ -1,0 +1,27 @@
+[project]
+name = "knotbot"
+version = "0.1.0"
+description = "Simulation test bench for a two-arm, camera + force guided rope-untying machine"
+requires-python = ">=3.10"
+dependencies = [
+  "numpy>=1.26",
+  "scipy>=1.11",
+  "mujoco>=3.2",
+  "scikit-image>=0.22",
+  "matplotlib>=3.8",
+  "imageio>=2.31",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["slow: long-running simulation tests"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["knotbot*"]
