@@ -300,6 +300,10 @@ class CameraPerception(Perception):
             b = pad[k - dr * k: k - dr * k + H, k - dc * k: k - dc * k + W]
             out |= hs < np.minimum(a, b) - p.valley_depth
         out &= mask
+        # Not near crossings (rope stacked 2 high): there the wedge between the
+        # strands looks like a valley but the skeleton junction must stay connected.
+        stacked = hs > 1.5 * self.config.rope.diameter
+        out &= ~ndi.binary_dilation(stacked, structure=disk(max(int(round(w)), 1)))
         return ndi.binary_dilation(out, structure=np.ones((2, 2), bool)) & mask
 
     def _perceive(self, frame: SensorFrame) -> Observation:
