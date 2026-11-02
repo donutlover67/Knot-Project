@@ -10,10 +10,15 @@ Construction
    open around ``t = pi``. Cutting a lobe of a trefoil diagram and pulling the
    two cut ends away to infinity gives exactly an overhand knot. ``a`` (the
    "lobe shape") changes how big the central triangle is relative to the lobes.
-2. Random affine stretch, small smooth Fourier shape noise, random mirror,
-   scaled so the body's largest xy extent equals the sampled ``loop_size``.
-3. Two tails leave the cut ends tangentially and turn gently away from each
-   other (smooth heading profile, never perfectly straight).
+2. An angular radial warp ``p -> exp(eye * cos(theta - 30deg)) p`` (a plane
+   homeomorphism, so the crossing structure is unchanged) enlarges one lobe
+   into a big "eye" the tail threads through, which is what a loose overhand
+   on a table looks like. Then a random affine stretch, small smooth Fourier
+   shape noise, random mirror, and scaling so the body's largest xy extent
+   equals the sampled ``loop_size``.
+3. Two tails leave the cut ends tangentially, turn outward over a few cm
+   (the cut lobe's arms converge, so they must) onto headings spread to
+   either side of the exit direction, then bow gently (never straight).
 4. The 2D self-intersections are found; over/under is assigned alternating
    along the rope (O, U, O, U, O, U), choosing the phase that yields the
    requested handedness (right-handed = all crossings positive, writhe +3).
@@ -32,7 +37,7 @@ Everything is deterministic in ``seed``.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from typing import Optional
 
 import numpy as np
@@ -64,7 +69,7 @@ TAIL_SPREAD_RANGE = (np.deg2rad(35), np.deg2rad(110))  # tail heading vs. the ex
 TAIL_BEND_RANGE = (np.deg2rad(-35), np.deg2rad(35))  # gentle extra heading change along a tail
 TAIL_TURN_LENGTH_RANGE = (0.04, 0.08)  # m of tail over which it turns onto its spread heading
 MAX_BODY_FRACTION = 0.6  # body never takes more than this share of the rope ...
-MAX_BODY_LENGTH = 0.46  # m ... nor more than this (a loose knot, not a sprawling one)
+MAX_BODY_LENGTH = 0.44  # m ... nor more than this (a loose knot, not a sprawling one)
 
 
 @dataclass
@@ -268,8 +273,8 @@ def _finish(rng: np.random.Generator, body: np.ndarray, rope: RopeConfig, ws: Wo
             p: KnotParams, pattern_fn, expected: int, spacing: float):
     """Attach tails, assign heights, trim, place. Returns dict of results.
 
-    `pattern_fn(n_passes, crossing_ids, signs_if_first_over)` returns the list of
-    over flags per pass along the rope.
+    `pattern_fn(n_passes, crossing_ids, is_first_pass, sign_if_first_over)`
+    returns the over flag of each pass along the rope.
     """
     L, d = rope.length, rope.diameter
     body_len2d = float(arc_length(body)[-1])
@@ -429,8 +434,7 @@ def _fill(rng: np.random.Generator, p: KnotParams, rope: RopeConfig) -> KnotPara
         rotation=_uniform(rng, (0, 2 * np.pi)),
     )
     vals = {k: (getattr(p, k) if getattr(p, k) is not None else v) for k, v in draws.items()}
-    # Keep the body a reasonable share of the rope (short ropes get smaller knots).
-    vals["center"] = p.center
+    vals["center"] = p.center  # sampled later, once the shape's extent is known
     return KnotParams(**vals)
 
 
