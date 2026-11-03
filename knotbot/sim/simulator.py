@@ -70,6 +70,9 @@ class RopeSim:
     """
 
     MAX_LIN_SPEED = 5.0  # m/s, above this the sim is considered unstable
+    # Contacts are soft: a pinched strand can transiently sink ~30% of a diameter
+    # into another without passing through. Above half a diameter we call it a fault.
+    MAX_PENETRATION_FRAC = 0.5
 
     def __init__(self, config: Config, initial_centerline: np.ndarray, seed: int = 0):
         self.cfg = config
@@ -164,7 +167,7 @@ class RopeSim:
         lin = d.cvel[self.rope_body_ids, 3:]
         if np.linalg.norm(lin, axis=1).max() > self.MAX_LIN_SPEED:
             return False
-        if self.max_penetration() > 0.3 * self.cfg.rope.diameter:
+        if self.max_penetration() > self.MAX_PENETRATION_FRAC * self.cfg.rope.diameter:
             return False
         return True
 
