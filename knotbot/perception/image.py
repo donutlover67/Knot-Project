@@ -69,7 +69,9 @@ class CameraPerceptionParams:
     min_component_px: int = 120
     spur_factor: float = 1.3  # spurs shorter than spur_factor * rope width (px) are pruned
     merge_factor: float = 1.8  # junctions joined by an edge shorter than this * width merge
-    merge_t_factor: float = 8.0  # ... two T junctions (3 branches each) merge up to this
+    merge_t_factor: float = 8.0
+    band_max_factor: float = 30.0
+    hairpin_width: float = 1.45  # dead-end branch this many rope widths wide = folded rope  # T's joined by a doubled band (two strands) merge up to this  # ... two T junctions (3 branches each) merge up to this
     dir_skip_factor: float = 0.9  # skip this * width px next to a junction for direction
     dir_len_px: float = 14.0  # length over which branch direction is estimated
     trim_factor: float = 0.9  # trim branches this * width px away from junction pixels
@@ -82,9 +84,21 @@ class CameraPerceptionParams:
     length_tolerance: float = 0.25  # relative path length error for valid
     short_path_tolerance: float = 0.025  # path shorter than rope by more -> invalid (tuned in sim)
     max_bridge_factor: float = 4.0
+    ou_min_evidence: float = 0.001  # m; a crossing with less height difference -> invalid
     ou_confident: float = 0.0025  # m; over/under height difference considered decisive
     bigon_dip: float = 0.3  # band height dip (* diameter) that marks a twisted bigon
-    valley_depth: float = 0.0025  # m, contact line between touching strands  # join broken pieces whose ends are within this * width
+    valley_depth: float = 0.0025
+    fill_holes_px: int = 12
+    seethrough_height: float = -1.0  # m; mask pixels this low show the table (a hole); <0 = off (no net gain measured)
+    mask_smooth_px: float = 1.0
+    modes: tuple = ("junction", "occlusion")  # tried in order; first valid one is used
+    always_compare: bool = False  # run all modes and require agreement
+    cut_low: float = 1.3  # occlusion cut: low pixel below this * diameter ...
+    cut_high: float = 1.55  # ... next to a pixel above this * diameter ...
+    cut_step: float = 0.005  # ... at least this much (m) higher
+    max_occl_bridge_factor: float = 9.0
+    bridge_penalty: float = 1.0
+    max_pairing_rank: int = 1  # traces needing a less likely pairing are reported invalid  # search cost added per gap bridge  # longest bridge under an occluding strand (* width)  # m, contact line between touching strands  # join broken pieces whose ends are within this * width
 
 
 # ------------------------------------------------------------- graph types ----
@@ -275,11 +289,45 @@ class CameraPerception(Perception):
 
     # ---------------------------------------------------------- public ----
     def perceive(self, frame: SensorFrame) -> Observation:
-        self.last_debug = {}
-        try:
-            return self._perceive(frame)
-        except _TraceFailure as exc:
-            return self._invalid(str(exc))
+        results = []
+        for mode in self.p.modes:
+            self.last_debug = {"mode": mode}
+            try:
+                obs = self._perceive(frame, mode)
+            except _TraceFailure as exc:
+                obs = self._invalid(f"[{mode}] {exc}")
+            results.append((mode, obs, self.last_debug))
+            if obs.valid and mode == self.p.modes[0] and not self.p.always_compare:
+                break
+        return self._choose(results)
+
+    def _choose(self, results) -> Observation:
+        """Pick among the per-mode observations. A valid one wins; if two modes are
+        valid but disagree on the crossings, report invalid (better than a confident
+        wrong diagram)."""
+        valid = [(m, o, d) for m, o, d in results if o.valid]
+        if not valid:
+            m, o, d = results[0]
+            self.last_debug = d
+            o.notes = " | ".join(f"[{m2}] {o2.notes}" if not o2.notes.startswith("[") else o2.notes
+                                 for m2, o2, _ in results)
+            return o
+        m, o, d = valid[0]
+        self.last_debug = d
+        if len(valid) > 1:
+            codes = {self._signature(o2) for _, o2, _ in valid}
+            if len(codes) > 1:
+                o.valid = False
+                o.notes = "modes disagree: " + " | ".join(f"[{m2}] {o2.notes}" for m2, o2, _ in valid)
+                return o
+        o.notes = f"[{m}] {o.notes}"
+        return o
+
+    @staticmethod
+    def _signature(obs: Observation) -> tuple:
+        """Orientation-free summary of a diagram: crossing count + over/under sequence."""
+        seq = [ov for _, _, ov in obs.diagram.passes()]
+        return (len(obs.diagram.crossings), min(tuple(seq), tuple(seq[::-1])))
 
     # --------------------------------------------------------- helpers ----
     def _invalid(self, reason: str, centerline: Optional[np.ndarray] = None) -> Observation:
@@ -327,7 +375,14 @@ class CameraPerception(Perception):
         mask = color & height_ok
         mask = ndi.binary_opening(mask, structure=disk(1))
         mask = ndi.binary_closing(mask, structure=disk(1))
-        mask = _fill_small_holes(mask, 12)
+        mask = _fill_small_holes(mask, p.fill_holes_px)
+        # Table seen through a small hole (a tight loop): keep it open even when
+        # the color image smears it shut.
+        # (raw depth: a 2-3 px hole disappears under any smoothing; rope pixels are
+        # >= 5 mm high so 1 mm sensor noise rarely reaches the threshold)
+        low = ok & (h < p.seethrough_height)
+        self._seethrough = low & (ndi.uniform_filter(low.astype(float), 3) > 0.3)
+        mask &= ~self._seethrough
         mask = _remove_small(mask, p.min_component_px)
         return mask, height, ok, plane
 
@@ -354,8 +409,9 @@ class CameraPerception(Perception):
         out &= ~ndi.binary_dilation(stacked, structure=disk(max(int(round(w)), 1)))
         return ndi.binary_dilation(out, structure=np.ones((2, 2), bool)) & mask
 
-    def _perceive(self, frame: SensorFrame) -> Observation:
+    def _perceive(self, frame: SensorFrame, mode: str = "junction") -> Observation:
         p = self.p
+        self._mode = mode
         r = self.config.rope.radius
         cam: CameraModel = frame.camera
         mask, height, depth_ok, plane = self._mask(frame)
@@ -369,16 +425,34 @@ class CameraPerception(Perception):
         self._m_per_px = table_depth / cam.fy
 
         # Skeleton: smooth the mask a little first to reduce spurs.
-        sm = ndi.gaussian_filter(mask.astype(float), 1.0) > 0.5
+        sm = ndi.gaussian_filter(mask.astype(float), p.mask_smooth_px) > 0.5
+        # keep small see-through holes between strands (a tight loop) open
+        sm &= ~(_fill_small_holes(mask, 10 ** 9) & ~mask & ~_fill_small_holes(mask, p.fill_holes_px))
+        sm &= ~self._seethrough
         # Split strands that lie side by side: the height map has a valley between them.
         valley = self._valleys(height, sm, w)
         self.last_debug["valley"] = valley
         sm = sm & ~valley
+        hv_ok = mask & np.isfinite(height)
+        hs = ndi.gaussian_filter(np.where(hv_ok, height, 0.0), 0.7) / np.maximum(
+            ndi.gaussian_filter(hv_ok.astype(float), 0.7), 1e-3)
+        hs = np.where(mask, hs, 0.0)
+        cut = np.zeros_like(sm)
+        if mode == "occlusion":
+            # Separate strands at different levels: remove the low pixels next to a
+            # strand lying on top. Each under strand then ends at the over strand's
+            # side and is re-joined underneath it by an occlusion bridge.
+            cut = self._occlusion_cut(hs, sm, w)
+            sm = sm & ~cut
+        self.last_debug["cut"] = cut
+        self._occl = {"mask": mask, "hs": hs, "cut": cut}
         sm = _remove_small(sm, max(int(w * w), 10))
         skel = skeletonize(sm)
         skel, (labels, node_pix, edges, cyc) = _prune_spurs(skel, p.spur_factor * w)
         # Drop tiny isolated skeleton pieces.
         edges = self._drop_tiny_components(node_pix, edges, 2.0 * w)
+        self._dist = ndi.distance_transform_edt(sm)
+        edges = self._unfold_hairpins(edges, w)
         self.last_debug["skeleton"] = skel
         if cyc > 3 * w:
             raise _TraceFailure(f"closed skeleton loop without endpoints ({cyc} px)")
@@ -403,11 +477,12 @@ class CameraPerception(Perception):
         self._internal = best["internal"]
         self.last_debug["regions"] = regions
         segments, problems, alt = best["segments"], best["problems"], best["rank"]
+        self._bridges = best.get("bridges", {})
 
         # Path pixels (row, col floats) with per-sample region tags.
         px = np.vstack([s["px"] for s in segments])
-        tag = np.concatenate([np.full(len(s["px"]), -1 if s["region"] is None else s["region"])
-                              for s in segments])
+        tag = np.concatenate([np.full(len(s["px"]), (-2 if s.get("occl") else -1) if s["region"] is None
+                                      else s["region"]) for s in segments])
         keep = np.r_[True, np.linalg.norm(np.diff(px, axis=0), axis=1) > 1e-6]
         px, tag = px[keep], tag[keep]
         if len(px) < 5:
@@ -422,10 +497,29 @@ class CameraPerception(Perception):
             # A path through a knot that is clearly shorter than the rope has almost
             # always cut a corner (a wrong pairing skipped part of a loop).
             problems.append(f"path {1000 * (Lrope - L):.0f} mm shorter than the rope")
-        n_expected = sum(R.n_cross for R in regions)
+        n_br, br_problem = self._bridge_crossings(px, tag)
+        if br_problem:
+            problems.append(br_problem)
+        n_expected = sum(R.n_cross for R in regions) + n_br
         diag = planar_diagram(centerline)
         notes = ([f"non-greedy pairing (rank {alt})"] if alt else []) + [
             f"image_crossings={n_expected}", f"crossings={len(diag.crossings)}", f"length={L:.3f}"] + ou_notes
+        max_rank = p.max_pairing_rank if mode == "junction" else 0
+        if alt and alt > max_rank:
+            # The straightest consistent pairings were rejected; a far-down-the-list
+            # pairing is almost always a wrong guess.
+            problems.append(f"only an unlikely branch pairing fits (rank {alt})")
+        prior = {n_.split(":")[0] for n_ in ou_notes if n_.endswith("-prior")}  # bigon ends set jointly
+        dzs = [float(n_.split("dz=")[1][:-2]) for n_ in ou_notes
+               if "dz=" in n_ and n_.split(".")[0] not in prior]
+        if dzs and min(dzs) < 1000 * p.ou_min_evidence:
+            problems.append(f"over/under evidence too weak ({min(dzs):.1f} mm)")
+        if any("ou-uncertain" in n_ for n_ in ou_notes):
+            problems.append("over/under not measurable at a crossing")
+        for R in regions:
+            if R.link is not None and R.mode() == "x" and _cumlen(R.link[2])[-1] > p.merge_t_factor * w:
+                problems.append("long band with an odd number of crossings (1 or 3?)")
+                break
         if len(diag.crossings) != n_expected:
             problems.append(f"traced path has {len(diag.crossings)} crossings, image shows {n_expected}")
         self.last_debug.update(path_px=px, tag=tag, centerline=centerline)
@@ -472,7 +566,9 @@ class CameraPerception(Perception):
             ra, rb = reg_of.get(e.a), reg_of.get(e.b)
             if ra is None or rb is None or ra == rb:
                 continue
-            if len(regions[ra].ends) == 3 and len(regions[rb].ends) == 3 and e.length <= p.merge_t_factor * w:
+            if len(regions[ra].ends) == 3 and len(regions[rb].ends) == 3 and (
+                    e.length <= p.merge_t_factor * w
+                    or (e.length <= p.band_max_factor * w and self._doubled(e.chain, w))):
                 cands.append((ei, ra, rb, e.length))
         cands = sorted(cands, key=lambda c: c[3])[:12]
         out = []
@@ -492,6 +588,71 @@ class CameraPerception(Perception):
         rec(0, frozenset(), [], 0.0)
         out.sort(key=lambda o: (-o[0], o[1]))
         return [o[2] for o in out[:max_hyp]]
+
+    def _unfold_hairpins(self, edges, w):
+        """A rope folded back on itself with touching legs shows up as ONE skeleton
+        branch, about two rope widths wide, ending in a dead end. The rope has only two
+        ends, so while there are more than two dead ends, the widest such branches are
+        replaced by a loop (two parallel legs joined at the fold)."""
+        p = self.p
+        n_nodes = max([max(e.a, e.b) for e in edges] + [0]) + 1
+        cnt = _incident_count(n_nodes, edges)
+        n_term = int(np.sum(cnt == 1))
+        if n_term <= 2:
+            return edges
+        cands = []
+        for ei, e in enumerate(edges):
+            if e.a == e.b:
+                continue
+            if cnt[e.b] == 1 and cnt[e.a] >= 3:
+                ch = e.chain
+            elif cnt[e.a] == 1 and cnt[e.b] >= 3:
+                ch = e.chain[::-1]
+            else:
+                continue
+            # ch runs junction -> tip; width over the part away from the junction
+            cl = _cumlen(ch.astype(float))
+            sel = (cl > 1.0 * w) & (cl < cl[-1] - 0.3 * w)
+            if sel.sum() < 3:
+                continue
+            width = 2.0 * self._dist[ch[sel, 0], ch[sel, 1]]
+            ratio = float(np.median(width)) / w
+            if ratio > p.hairpin_width:
+                cands.append((ratio, ei, ch))
+        cands.sort(key=lambda c: -c[0])
+        edges = list(edges)
+        for ratio, ei, ch in cands:
+            if n_term <= 2:
+                break
+            c = ch.astype(float)
+            sm_c = ndi.gaussian_filter1d(c, 2.0, axis=0, mode="nearest")
+            t = np.gradient(sm_c, axis=0)
+            t /= np.maximum(np.linalg.norm(t, axis=1, keepdims=True), 1e-9)
+            nrm = np.stack([-t[:, 1], t[:, 0]], 1)
+            cl = _cumlen(c)
+            off = 0.5 * w * np.clip(cl / max(w, 1.0), 0.0, 1.0)[:, None]
+            leg1 = c + off * nrm
+            leg2 = c - off * nrm
+            loop = np.vstack([leg1, leg2[::-1]])
+            loop = np.round(loop).astype(int)
+            H, W = self._dist.shape
+            loop[:, 0] = np.clip(loop[:, 0], 0, H - 1)
+            loop[:, 1] = np.clip(loop[:, 1], 0, W - 1)
+            j = edges[ei].a if cnt[edges[ei].a] >= 3 else edges[ei].b
+            edges[ei] = _Edge(j, j, loop)
+            n_term -= 1
+            self.last_debug.setdefault("hairpins", []).append(round(ratio, 2))
+        return edges
+
+    def _doubled(self, chain: np.ndarray, w: float) -> bool:
+        """Does this skeleton edge carry two strands (stacked: ~2 diameters high, or
+        side by side: ~2 widths wide) along most of its length?"""
+        d = self.config.rope.diameter
+        rr, cc = chain[:, 0], chain[:, 1]
+        hs = self._occl["hs"][rr, cc]
+        wide = 2.0 * self._dist[rr, cc]
+        frac = np.mean((hs > 1.5 * d) | (wide > 1.6 * w))
+        return bool(frac > 0.7)
 
     def _regions(self, node_pix, edges, w, links=()):
         p = self.p
@@ -711,6 +872,9 @@ class CameraPerception(Perception):
         for i, R in enumerate(regions):
             if len(R.ends) >= 4 and R.visits != len(R.pairing) // 2:
                 problems.append(f"crossing region {i} visited {R.visits}x")
+            if R.link is not None and len(R.ends) == 4 and any(
+                    R.end_node[a] == R.end_node[b] for a, b in R.pairing.items()):
+                problems.append(f"band of region {i} not followed")
         used = {sg["edge"] for sg in segments if sg["edge"] is not None}
         unused_len = sum(e.length for i, e in enumerate(edges) if i not in used and i not in self._internal)
         if unused_len > 3 * self._w:
@@ -745,7 +909,7 @@ class CameraPerception(Perception):
             sub = px[:: 2] if len(px) > 4 else px
             n_diag = len(planar_diagram(np.c_[sub, np.zeros(len(sub))]).crossings)
             cost = (100.0 * len(problems) + 5.0 * abs(n_diag - n_cross)
-                    + abs(L - Lrope) / (0.05 * Lrope) + (tot[order[0]] - tot[ci]))
+                    + abs(L - Lrope) / (0.05 * Lrope) + (tot[order[0]] - tot[ci]) + self._bridge_cost)
             if best is None or cost < best["cost"]:
                 best = {"cost": cost, "segments": segments, "problems": problems, "rank": rank,
                         "pairings": [dict(R.pairing) for R in regions]}
@@ -762,6 +926,9 @@ class CameraPerception(Perception):
         """Walk the rope from a terminal end to the other; returns path segments."""
         internal = self._internal
         self._bridges = {}
+        self._bridge_occluded = {}
+        self._term_dir = {}
+        self._bridge_cost = 0.0
         self._edges = edges
         self._end_ids = {}
         for ri, R in enumerate(regions):
@@ -783,6 +950,7 @@ class CameraPerception(Perception):
         if len(terminals) > 2:
             terminals = self._bridge_gaps(terminals, edges, regions, node_region, w)
         if len(terminals) != 2:
+            self.last_debug["edges"] = edges
             raise _TraceFailure(f"expected 2 rope ends, found {len(terminals)}")
 
         # Choose the start terminal: arbitrary but deterministic (top-most first pixel).
@@ -812,8 +980,11 @@ class CameraPerception(Perception):
                 e2 = edges[nxt[0]]
                 b = (e2.chain[0] if nxt[1] == 0 else e2.chain[-1]).astype(float)
                 gap = np.linalg.norm(b - a)
-                n = max(int(gap), 2)
-                segments.append({"px": np.linspace(a, b, n)[1:-1], "edge": None, "region": None})
+                n = max(int(gap * 1.2), 2)
+                da, db = self._term_dir[far], self._term_dir[nxt]
+                br = _hermite(a, da * 0.5 * gap, b, -db * 0.5 * gap, n + 1)[1:-1]
+                occl = self._bridge_occluded.get(far, False)
+                segments.append({"px": br, "edge": None, "region": None, "occl": occl})
                 cur = nxt
                 continue
             if far not in self._end_ids:
@@ -833,7 +1004,7 @@ class CameraPerception(Perception):
             gap = np.linalg.norm(b - a)
             n = max(int(gap * 1.5), 3)
             mode = R.mode()
-            if R.link is not None and mode in ("bigon", "touch") and R.end_node[k] != R.end_node[k2]:
+            if R.link is not None and R.end_node[k] != R.end_node[k2]:
                 # Both strands run along the band. Offset this strand to the side
                 # opposite its entry side: in a bigon the strands then cross at both
                 # ends of the band; for touching strands, use the entry side instead.
@@ -841,8 +1012,13 @@ class CameraPerception(Perception):
                 ch_b = band if R.end_node[k] == 0 else band[::-1]
                 u = (n2 - n1) / max(np.linalg.norm(n2 - n1), 1e-9)
                 nrm = np.array([-u[1], u[0]])
-                sgn = -R.end_side[k] if mode == "bigon" else R.end_side[k]
-                mid = ch_b + sgn * 0.25 * w * nrm
+                if mode == "bigon":
+                    prof = np.full(len(ch_b), -R.end_side[k], float)
+                elif mode == "x":  # enter on one side, leave on the other: cross mid-way
+                    prof = np.linspace(R.end_side[k], R.end_side[k2], len(ch_b))
+                else:  # touching strands stay on their side
+                    prof = np.full(len(ch_b), R.end_side[k], float)
+                mid = ch_b + prof[:, None] * 0.25 * w * nrm[None, :]
                 pts = np.vstack([a, mid, b])
                 cl = _cumlen(pts)
                 uu = np.arange(0, cl[-1], 1.0)[1:]
@@ -858,39 +1034,139 @@ class CameraPerception(Perception):
             raise _TraceFailure("tracing did not terminate")
         return segments
 
+    @staticmethod
+    def _bridge_crossings(px: np.ndarray, tag: np.ndarray):
+        """Crossings of the traced pixel path that involve an occlusion bridge."""
+        if not np.any(tag == -2):
+            return 0, ""
+        from knotbot.topology.diagram import segment_intersections
+        n = 0
+        runs_hit = set()
+        seg_tag = np.minimum(tag[:-1], tag[1:])
+        for i, j, _, _ in segment_intersections(px):
+            if seg_tag[i] == -2 or seg_tag[j] == -2:
+                n += 1
+                runs_hit.add(i if seg_tag[i] == -2 else j)
+        # every bridge must pass under something
+        idx = np.where(tag == -2)[0]
+        runs = np.split(idx, np.where(np.diff(idx) > 1)[0] + 1)
+        lonely = sum(1 for rr in runs if not any(rr[0] - 1 <= k <= rr[-1] for k in runs_hit))
+        return n, (f"{lonely} occlusion bridge(s) cross nothing" if lonely else "")
+
+    def _occlusion_cut(self, hs: np.ndarray, mask: np.ndarray, w: float) -> np.ndarray:
+        """Low mask pixels (rope at table level) touching a much higher rope pixel."""
+        p = self.p
+        d = self.config.rope.diameter
+        hm = np.where(mask, hs, -1.0)
+        hmax = ndi.maximum_filter(hm, size=3)
+        cut = mask & (hs < p.cut_low * d) & (hmax > p.cut_high * d) & (hmax - hs > p.cut_step)
+        # 2 px wide on the low side
+        cut2 = ndi.binary_dilation(cut, structure=np.ones((3, 3), bool)) & mask & (hs < p.cut_low * d)
+        return cut | cut2
+
     def _bridge_gaps(self, terminals, edges, regions, node_region, w):
-        """Join broken rope pieces: pair terminals that are close and face each other."""
+        """Join rope pieces across gaps: a strand hidden under another one (occlusion)
+        or a small break in the mask. Terminals whose tip runs into more rope are
+        'occluded' and should be paired; tips that end on the table are rope ends.
+        Picks the pairing (leaving exactly two terminals unpaired, if possible) with the
+        lowest cost: gap length, facing directions, support by the rope mask."""
+        p = self.p
         self._bridges = {}
-        pts, dirs = [], []
+        self._bridge_occluded = {}
+        info = getattr(self, "_occl", None)
+        H, W = info["mask"].shape if info else (0, 0)
+        pts, dirs, occl = [], [], []
         for ei, side in terminals:
             e = edges[ei]
             ch = e.chain if side == 1 else e.chain[::-1]  # ordered toward the terminal
             ch = ch.astype(float)
             cl = _cumlen(ch[::-1])
-            j = int(np.searchsorted(cl, min(self.p.dir_len_px, cl[-1]))) if len(ch) > 1 else 0
-            d = ch[-1] - ch[::-1][min(j, len(ch) - 1)]
-            nrm = np.linalg.norm(d)
+            j = int(np.searchsorted(cl, min(p.dir_len_px, cl[-1]))) if len(ch) > 1 else 0
+            dvec = ch[-1] - ch[::-1][min(j, len(ch) - 1)]
+            nrm = np.linalg.norm(dvec)
+            dvec = dvec / nrm if nrm > 0 else np.zeros(2)
             pts.append(ch[-1])
-            dirs.append(d / nrm if nrm > 0 else np.zeros(2))
-        cand = []
-        for i, j in itertools.combinations(range(len(terminals)), 2):
+            dirs.append(dvec)
+            # does the rope continue (under something) beyond the tip?
+            o = False
+            if info is not None:
+                run = 0
+                for t in np.arange(1.0, 1.6 * w + 4, 1.0):
+                    q = np.round(ch[-1] + t * dvec).astype(int)
+                    if not (0 <= q[0] < H and 0 <= q[1] < W):
+                        break
+                    if info["cut"][q[0], q[1]]:
+                        o = True
+                        break
+                    if not info["mask"][q[0], q[1]]:
+                        break
+                    run += 1
+                o = o or run > 0.9 * w + 2
+            occl.append(o)
+        self._term_dir = {t: dirs[k] for k, t in enumerate(terminals)}
+        self.last_debug["terminals"] = [(pts[k], dirs[k], occl[k]) for k in range(len(terminals))]
+        n = len(terminals)
+        cand = {}
+        for i, j in itertools.combinations(range(n), 2):
             if terminals[i][0] == terminals[j][0]:
                 continue
             v = pts[j] - pts[i]
             dist = np.linalg.norm(v)
-            if dist > self.p.max_bridge_factor * w or dist == 0:
+            maxd = (p.max_occl_bridge_factor if (occl[i] and occl[j]) else p.max_bridge_factor) * w
+            if dist == 0 or dist > maxd:
                 continue
             u = v / dist
-            align = 0.5 * (dirs[i] @ u - dirs[j] @ u)
-            if align > 0.5:
-                cand.append((dist * (2 - align), i, j))
-        used = set()
-        for _, i, j in sorted(cand):
-            if i in used or j in used:
+            fi, fj = dirs[i] @ u, -dirs[j] @ u
+            if min(fi, fj) < 0.35:
                 continue
+            support = 1.0
+            hidden = False
+            if info is not None:
+                k = max(int(dist), 2)
+                q = np.round(pts[i][None] + np.linspace(0, 1, k)[:, None] * v[None]).astype(int)
+                q[:, 0] = np.clip(q[:, 0], 0, H - 1)
+                q[:, 1] = np.clip(q[:, 1], 0, W - 1)
+                support = float(info["mask"][q[:, 0], q[:, 1]].mean())
+                hidden = bool(np.max(info["hs"][q[:, 0], q[:, 1]]) > p.cut_high * self.config.rope.diameter)
+                if dist > p.max_bridge_factor * w and (support < 0.7 or not hidden):
+                    continue
+            cost = dist / w * 0.15 + (1 - fi) + (1 - fj) + 0.8 * (1 - support)
+            cand[(i, j)] = (cost, hidden)
+        self.last_debug["bridge_cand"] = dict(cand)
+        # unpaired cost: free ends are cheap, occluded tips expensive
+        unp = [0.0 if not occl[k] else 2.5 for k in range(n)]
+        best = [np.inf, None]
+        want_unpaired = 2 if n % 2 == 0 else 1
+        order = list(range(n))
+
+        def rec(rest, chosen, cost, n_unp):
+            if cost >= best[0]:
+                return
+            if not rest:
+                if n_unp == want_unpaired or (n_unp < want_unpaired):
+                    best[0], best[1] = cost, list(chosen)
+                return
+            a = rest[0]
+            rest2 = rest[1:]
+            for b in rest2:
+                key = (min(a, b), max(a, b))
+                if key in cand:
+                    chosen.append(key)
+                    rec([x for x in rest2 if x != b], chosen, cost + cand[key][0], n_unp)
+                    chosen.pop()
+            if n_unp < want_unpaired:
+                rec(rest2, chosen, cost + unp[a], n_unp + 1)
+
+        if n <= 14:
+            rec(order, [], 0.0, 0)
+        used = set()
+        self._bridge_cost = sum(cand[k][0] + p.bridge_penalty for k in (best[1] or []))
+        for i, j in best[1] or []:
             used |= {i, j}
             self._bridges[terminals[i]] = terminals[j]
             self._bridges[terminals[j]] = terminals[i]
+            self._bridge_occluded[terminals[i]] = cand[(i, j)][1]
+            self._bridge_occluded[terminals[j]] = cand[(i, j)][1]
         return [t for k, t in enumerate(terminals) if k not in used]
 
     # ----------------------------------------------------------- heights ----
@@ -907,6 +1183,15 @@ class CameraPerception(Perception):
         zc = np.clip(top - r, r, None)
         s_px = _cumlen(px)
         notes = []
+        # Occlusion bridges: the hidden strand lies on the table, the strand over it
+        # is at least one diameter up.
+        br = tag == -2
+        if br.any():
+            zc[br] = r
+            from scipy.spatial import cKDTree
+            near = cKDTree(px[br]).query(px[~br], distance_upper_bound=0.8 * w)[0] < np.inf
+            idx = np.where(~br)[0][near]
+            zc[idx] = np.maximum(zc[idx], 2.2 * r)
         # Over / under per crossing region.
         for ri, R in enumerate(regions):
             if not R.is_crossing:
