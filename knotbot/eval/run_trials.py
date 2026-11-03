@@ -230,7 +230,8 @@ def run_many(specs: list[TrialSpec], out_path: Path, workers: int = 4, resume: b
     print(f"{len(todo)} trials to run ({len(specs) - len(todo)} already in {out_path})", flush=True)
     ctx = mp.get_context("spawn")
     t0 = time.time()
-    with ctx.Pool(workers, maxtasksperchild=10) as pool, out_path.open("a") as f:
+    # One trial per process: reusing a process across simulations corrupted OSMesa renders.
+    with ctx.Pool(workers, maxtasksperchild=1) as pool, out_path.open("a") as f:
         for k, rec in enumerate(pool.imap_unordered(_worker, todo), 1):
             rec.pop("_frames", None)
             f.write(json.dumps(rec) + "\n")

@@ -32,6 +32,24 @@ Pipeline (see :class:`CameraPerception`):
    the perspective bias of using the top surface.
 7. Light smoothing (3 mm), resample to ~1 cm, planar diagram.
 
+Mid-episode additions (rope states after a pull):
+- Hairpins: a dead-end skeleton branch ~2 rope widths wide is a rope folded back
+  with touching legs; while there are more than 2 dead ends, such branches are
+  replaced by a loop (two parallel legs), so the trace goes out and back.
+- Doubled bands: two T junctions joined by a long branch that is stacked (~2 d high)
+  or ~2 widths wide are merged as one band region (up to `band_max_factor` widths);
+  every strand through a band follows it (the band length counts for the path).
+- Gap bridges: rope pieces are joined by a global matching of dead ends (tips that
+  run into more rope must be paired; tips on the table are rope ends).
+- Mode "occlusion" (fallback when the junction mode is invalid): low pixels next to
+  a strand lying on top are cut away, and each under strand is re-joined beneath
+  the over strand by a bridge (which is then an under pass by construction).
+- Extra validity checks against confident-but-wrong answers: the pairing must be one
+  of the two straightest consistent ones, every crossing needs >= 1 mm of height
+  evidence, a long band with an odd crossing count is rejected (1 or 3 is
+  ambiguous), occlusion bridges must cross something, and a broken frame (mostly
+  missing depth) is reported as such.
+
 valid=False (with the reason in `notes`) when: no rope, not exactly two rope ends,
 a crossing region not traversed the expected number of times, skeleton left off the
 path, the path's crossings disagree with the crossings seen in the image, or the
@@ -88,6 +106,7 @@ class CameraPerceptionParams:
     ou_confident: float = 0.0025  # m; over/under height difference considered decisive
     bigon_dip: float = 0.3  # band height dip (* diameter) that marks a twisted bigon
     valley_depth: float = 0.0025
+    max_missing_depth: float = 0.3  # more missing depth than this = broken frame
     fill_holes_px: int = 12
     seethrough_height: float = -1.0  # m; mask pixels this low show the table (a hole); <0 = off (no net gain measured)
     mask_smooth_px: float = 1.0
@@ -414,6 +433,9 @@ class CameraPerception(Perception):
         self._mode = mode
         r = self.config.rope.radius
         cam: CameraModel = frame.camera
+        bad = 1.0 - float(np.mean(np.isfinite(frame.depth) & (frame.depth > 0)))
+        if bad > p.max_missing_depth:
+            raise _TraceFailure(f"depth image {100 * bad:.0f}% missing/NaN: sensor or renderer fault")
         mask, height, depth_ok, plane = self._mask(frame)
         self.last_debug["mask"] = mask
         if mask.sum() < p.min_component_px:
