@@ -46,7 +46,8 @@ def load(paths) -> list[dict]:
 def condition_key(rec: dict) -> tuple:
     s = rec["spec"]
     lim = s["force_limit"] if s["force_feedback"] else None
-    return (s["perception"], s["force_feedback"], lim, json.dumps(s.get("overrides", {}), sort_keys=True))
+    p = s["perception"] + (" + clump planner" if s.get("planner") == "clump" else "")
+    return (p, s["force_feedback"], lim, json.dumps(s.get("overrides", {}), sort_keys=True))
 
 
 def condition_name(key: tuple) -> str:

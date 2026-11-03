@@ -52,6 +52,7 @@ class TrialSpec:
     overrides: dict = field(default_factory=dict)  # e.g. {"rope.friction_rope": 0.8}
     record_frames: bool = False  # keep top-view images per move (for visualization)
     max_moves: int | None = None
+    planner: str = "baseline"  # "baseline" (trace the knot) | "clump" (pull strands on the clump)
     verify_pull_apart: bool = False  # after the episode, pull both ends apart (sim-only cross-check)
 
 
@@ -159,8 +160,8 @@ def run_trial(spec: TrialSpec) -> dict:
                 "index": i,
                 "label": m.label,
                 "status": result.status.value,
-                "perception_valid": bool(obs_before.valid),
-                "perceived_crossings": len(obs_before.diagram.crossings),
+                "perception_valid": bool(obs_before.valid) if obs_before is not None else True,
+                "perceived_crossings": len(obs_before.diagram.crossings) if obs_before is not None else None,
                 "distance_planned": float(m.distance),
                 "distance_pulled": float(result.distance_pulled),
                 "anchored": m.anchor is not None,
@@ -179,13 +180,31 @@ def run_trial(spec: TrialSpec) -> dict:
                     "move": m,
                     "steps": [(s.time, s.tension, s.anchor_tension) for s in result.steps],
                     "status": result.status.value,
-                    "obs_centerline": obs_before.centerline,
+                    "obs_centerline": obs_before.centerline if obs_before is not None else None,
                 })
             state["before"] = after
             state["core_trace"] = []
 
-        ep = run_episode(arms, perception, planner, cfg, is_done=is_done, on_move=on_move,
-                         step_callback=step_cb)
+        if spec.planner == "clump":
+            from knotbot.planner.clump import ClumpPlanner, run_clump_episode
+
+            end_tests: list[dict] = []
+
+            def on_end_test(i: int, test, a) -> None:
+                after = _gt(a)
+                end_tests.append({"index": i, "status": test.status, "untied_by_robot": bool(test.untied),
+                                  "separation": float(test.separation), "peak_tension": float(test.peak_tension),
+                                  "before": state["before"], "after": after,
+                                  "change": _classify_change(state["before"], after)})
+                state["before"] = after
+                state["core_trace"] = []
+
+            ep = run_clump_episode(arms, CameraPerception(cfg), ClumpPlanner(cfg), cfg, on_move=on_move,
+                                   on_end_test=on_end_test, step_callback=step_cb, max_moves=spec.max_moves)
+            rec["end_tests"] = end_tests
+        else:
+            ep = run_episode(arms, perception, planner, cfg, is_done=is_done, on_move=on_move,
+                             step_callback=step_cb)
         final = _gt(arms)
         rec.update(
             status="ok",
@@ -254,6 +273,7 @@ def main(argv=None) -> None:
     ap.add_argument("--limits", nargs="+", type=float, default=[5.0])
     ap.add_argument("--override", nargs="*", default=[], help="section.name=value, e.g. rope.friction_rope=0.8")
     ap.add_argument("--max-moves", type=int, default=None)
+    ap.add_argument("--planner", default="baseline", choices=["baseline", "clump"])
     ap.add_argument("--verify", action="store_true", help="pull both ends apart after each episode")
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--out", required=True)
@@ -271,7 +291,8 @@ def main(argv=None) -> None:
                 for lim in limits:
                     specs.append(TrialSpec(seed=seed, perception=p, force_feedback=(ff == "on"),
                                            force_limit=lim, overrides=dict(overrides),
-                                           max_moves=args.max_moves, verify_pull_apart=args.verify))
+                                           max_moves=args.max_moves, verify_pull_apart=args.verify,
+                                           planner=args.planner))
     out = Path(args.out) / "trials.jsonl"
     meta = {"argv": sys.argv, "n_specs": len(specs), "started": time.strftime("%Y-%m-%d %H:%M:%S")}
     try:

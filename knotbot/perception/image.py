@@ -320,6 +320,10 @@ class CameraPerception(Perception):
                 break
         return self._choose(results)
 
+    def rope_mask(self, frame: SensorFrame):
+        """Public access to the rope segmentation: (mask, height above table, depth-valid, plane coefs)."""
+        return self._mask(frame)
+
     def rough_rope_points(self, frame: SensorFrame, max_points: int = 4000) -> Optional[np.ndarray]:
         """Rope mask pixels as world points (x, y, height of rope top above the table).
 
