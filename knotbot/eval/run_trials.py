@@ -66,7 +66,7 @@ def make_config(spec: TrialSpec) -> Config:
         cfg.control.max_moves = spec.max_moves
     for key, value in spec.overrides.items():
         section, name = key.split(".")
-        if section in ("knot", "planner"):  # generator / planner parameters, handled in run_trial
+        if section in ("knot", "planner", "clump"):  # generator / planner parameters, handled in run_trial
             continue
         sub = getattr(cfg, section)
         if not hasattr(sub, name):
@@ -213,7 +213,16 @@ def run_trial(spec: TrialSpec) -> dict:
                 state["before"] = after
                 state["core_trace"] = []
 
-            ep = run_clump_episode(arms, CameraPerception(cfg), ClumpPlanner(cfg), cfg, on_move=on_move,
+            from knotbot.planner.clump import ClumpParams
+
+            clump_kw = {}
+            for k, v in spec.overrides.items():
+                if k.startswith("clump."):
+                    name = k.split(".", 1)[1]
+                    default = getattr(ClumpParams(), name)
+                    clump_kw[name] = tuple(v) if isinstance(default, tuple) else type(default)(v)
+            ep = run_clump_episode(arms, CameraPerception(cfg), ClumpPlanner(cfg, ClumpParams(**clump_kw)), cfg,
+                                   on_move=on_move,
                                    on_end_test=on_end_test, step_callback=step_cb, max_moves=spec.max_moves)
             rec["end_tests"] = end_tests
         else:
@@ -298,7 +307,7 @@ def main(argv=None) -> None:
     overrides = {}
     for kv in args.override:
         k, v = kv.split("=")
-        overrides[k] = float(v)
+        overrides[k] = [float(x) for x in v.split(",")] if "," in v else float(v)
     specs = []
     for seed in seed_list(args.set, args.n, args.start):
         for p in args.perception:
