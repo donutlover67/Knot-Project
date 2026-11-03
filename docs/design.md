@@ -75,7 +75,9 @@ pull loop runs in `control/`, so the stop rule is identical in simulation and on
   The controller zeroes each load cell after grasping.
 - Release lowers the held point onto whatever supports it (the table, or the strand underneath)
   so it never pushes one strand through another.
-- Headless rendering uses OSMesa (EGL is not available in the container).
+- Headless rendering uses OSMesa (EGL is not available in the container). **Each trial runs in
+  a fresh process.** When one process ran several simulations, some renders came back corrupted
+  (NaN depth, dark image). This never happened with one simulation per process.
 
 ## 4. Sim-to-real gaps (tracked)
 
@@ -142,6 +144,18 @@ pull loop runs in `control/`, so the stop rule is identical in simulation and on
      bias.
   6. The observation is marked invalid (with a reason) if the path is more than 2.5% short or
      more than 25% off the rope length.
+- **Second tuning round on mid-episode frames** (dev seeds only). Additions:
+  - folded "hairpin" strands;
+  - two strands running along one band;
+  - joining broken pieces with one global matching;
+  - an "occlusion" fallback that cuts away low pixels beside a strand lying on top;
+  - extra rejection rules, so the camera reports "invalid" rather than give a confident wrong
+    answer.
+
+  On mid-episode validation frames the gain was small (43% → 46% fully correct). The real
+  limitation is tight knot cores, where strands lie stacked along long stretches.
+- **Rough rope points.** `rough_rope_points` returns the rope mask as 3D points with heights,
+  with no tracing. Recovery moves use it.
 - **Accuracy and failure modes.** See `results.md` for the measured accuracy. The main failure is
   tight knots, where strands touch or stack along a band so the X shape disappears from the
   skeleton.
@@ -200,6 +214,18 @@ Everything is expressed in table coordinates with an arm index, so no robot mode
   - 3 simulation faults happen in a row.
 - **Arm choice.** Each arm is limited to a reach disk around its base. The arm whose base lies in
   the pull direction is preferred.
+
+**Recovery when perception is invalid.** Mid-episode, strands often end up stacked or side by
+side, and the camera cannot trace the rope. Recapturing a static scene gives the same answer
+every time, so the robot changes the scene instead (`planner/recovery.py`):
+1. Using only the mask and heights, grasp the highest point (the top strand of the stack).
+2. Lift it 4 cm and shift it 3 cm. The direction is away from the stack center and rotates by
+   90° on each consecutive attempt.
+3. Put it down and look again.
+
+At most 3 recoveries in a row are allowed, and each counts as a move under the same force rule.
+On 40 dev seeds (400–439) camera success rose to 31/40, from 18–23/40 on other dev seed sets
+without recovery.
 
 **What may differ on hardware:**
 - load-cell drift and lag, which may need 3 confirming samples or a lower limit;
