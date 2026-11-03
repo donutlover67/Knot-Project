@@ -22,6 +22,13 @@ Sequence
    gripper in use (SLIP), and, with force feedback only, tension.
 6. Lower the pulled point back to table height and release; the pull arm is
    released first, then the anchor. Then `hold()` for `ctrl.settle_time`.
+   The descent is force guarded in BOTH modes: it stops as soon as the tension
+   rises by more than `lower_force_limit` (2 N) above its lowest value during
+   the descent, which happens when the held point is
+   being pressed down onto another strand (seen in simulation: 8-14 N spikes
+   right at the end of otherwise low-tension moves). This guard belongs to
+   placing the rope, not to the pull, so the no-force-feedback comparison
+   (open-loop pulls) is unaffected.
 
 Force rule (force feedback on)
 ------------------------------
@@ -91,7 +98,7 @@ def execute_move(arms: ArmPair, move: Move, ctrl: ControlConfig,
                  step_callback: Optional[StepCallback] = None, *,
                  force_confirm_samples: int = 2, backoff: float = 0.01, tare: bool = True,
                  tare_samples: int = 3, min_pull: float = 0.03,
-                 position_tolerance: float = 0.001) -> MoveResult:
+                 position_tolerance: float = 0.001, lower_force_limit: float = 2.0) -> MoveResult:
     """Run one move on `arms`. Never raises for hardware faults: they become ERROR results.
 
     Every gripper that was asked to grasp is released before returning, on
@@ -242,11 +249,19 @@ def execute_move(arms: ArmPair, move: Move, ctrl: ControlConfig,
             if status == MoveStatus.FORCE_LIMIT and backoff > 0:
                 notes.append(f"backed off {backoff:.3f} m before release")
             n_max = int(np.ceil((lift + backoff) / (move.speed * dt))) * 3 + 20
+            t_min = max(tension(pull_arm), tension(anchor_arm))
             for _ in range(n_max):
                 if np.linalg.norm(np.asarray(arms.gripper_position(pull_arm), float) - target) <= position_tolerance:
                     break
                 arms.step_toward(pull_arm, target, move.speed)
-                peak = max(peak, tension(pull_arm), tension(anchor_arm))
+                t_low = max(tension(pull_arm), tension(anchor_arm))
+                peak = max(peak, t_low)
+                t_min = min(t_min, t_low)
+                if t_low - t_min > lower_force_limit:
+                    # The held point is being pressed onto another strand: stop
+                    # descending here and let the gripper open (guarded placement).
+                    notes.append(f"lowering stopped at {t_low:.1f} N")
+                    break
     except Exception as exc:
         notes.append(f"lowering failed: {type(exc).__name__}: {exc}")
     # Pull arm first: the pulled strand relaxes while the anchor still pins the knot.

@@ -431,3 +431,23 @@ def test_episode_with_baseline_planner(ff):
                         and np.dot(a.move.direction, b.move.direction) >= np.cos(np.deg2rad(20)))
                 assert not same
             assert a.peak_tension < 5.0 + 200.0 * 0.05 * 0.02 * 2.5  # at most ~2 steps past the limit
+
+
+class PressingArms(FakeArms):
+    """Tension rises when the gripper is lowered below 2 cm (pressing onto a strand)."""
+
+    def _tension(self):
+        a = self.pull_arm
+        if a is not None and self.holding[a] and self.pos[a][2] < 0.02 and self._disp() > 0.01:
+            return 300.0 * (0.02 - self.pos[a][2])
+        return 0.0
+
+
+@pytest.mark.parametrize("ctrl", [FF, NOFF])
+def test_lowering_is_force_guarded_in_both_modes(ctrl):
+    arms = PressingArms()
+    res = execute_move(arms, make_move(distance=0.1, anchor=False), ctrl)
+    assert res.status == MoveStatus.COMPLETED
+    assert "lowering stopped" in res.notes
+    assert res.peak_tension < 3.5
+    assert arms.release_pos[1][2] > 0.01

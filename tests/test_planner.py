@@ -302,3 +302,22 @@ def test_never_gives_up_while_crossings_remain():
         moves = planner.propose(make_obs(C), hist)
         assert moves
         hist.append(MoveResult(move=moves[0], status=MoveStatus.FORCE_LIMIT))
+
+
+def test_recenter_first_when_knot_near_table_edge():
+    cfg = Config()
+    C = overhand_centerline(offset=(-0.30, -0.22), rotate_deg=30)
+    planner = BaselinePlanner(cfg)
+    m = planner.propose(make_obs(C), [])[0]
+    assert move_kind(m) == "recenter"
+    d = planar_diagram(C)
+    centroid = np.mean([c.point for c in d.crossings], axis=0)
+    assert np.dot(m.direction, unit(-centroid)) > 0.99
+    assert m.anchor is None and m.distance >= 0.03
+    # not more than twice in a row
+    hist = [MoveResult(move=m, status=MoveStatus.COMPLETED)] * 2
+    planner2 = BaselinePlanner(cfg)
+    planner2._seen = 2  # pretend these were ingested (no progress blocking)
+    assert move_kind(planner2.propose(make_obs(C), hist)[0]) != "recenter"
+    # centered knot: tuck moves first
+    assert move_kind(BaselinePlanner(cfg).propose(make_obs(overhand_centerline()), [])[0]) == "undo_tuck"

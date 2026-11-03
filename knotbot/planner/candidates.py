@@ -18,16 +18,26 @@ knot side       the side of a pass that faces the knot interior (away from the
 
 Move kinds
 ----------
-undo_tuck  grasp the rope a few cm on the knot side of the last pass, pull
-           that point away from the crossing (lifted) by about the tail length,
-           so the free end is drawn back through the loop. Optionally a second
-           arm anchors the knot (on the partner strand of that crossing, or on
-           the same strand beyond the previous pass) so rope feeds from the
-           tail side instead of cinching the knot.
+undo_tuck  grasp the rope a few cm on the knot side of the last pass (on the
+           free arc just inside it, "seg0", or on the next free arc further
+           in, "seg1", when the last two passes are too close for a gripper),
+           and pull that point (lifted 3 cm) away from the crossing, along
+           the reversed rope tangent, by ~1.3 x the tail length + 6 cm, so the
+           free end is drawn back through the loop. Ranking prefers the end
+           whose tail passes UNDER its last crossing: in simulation, pulling
+           that end loosened the knot in every trial, pulling the over-tail end
+           tightened it. Unanchored pulls are preferred; anchored variants
+           (second arm on the far half of the knot, beyond the partner pass)
+           are alternatives (in sim they caused contact faults and did not
+           help more). The pull is partial in general; the episode repeats it.
+recenter   drag the knot body (top strand near the centroid, lifted 1 cm)
+           toward the table center; first while the knot is near the table
+           edge (pulls there get truncated), at most twice in a row.
 loosen     grasp the longest crossing-free arc inside the knot and pull it a
-           few cm outward from the knot centroid to open the loop.
+           few cm outward from the knot centroid (fallback only).
 spread     anchor near one end, pull near the other end away from it, to
-           straighten a rope whose crossings do not form a knot pattern.
+           straighten a rope whose crossings do not form a knot pattern
+           (first choice with 1-2 crossings).
 """
 
 from __future__ import annotations
@@ -79,6 +89,13 @@ class PlannerParams:
     reach_step: float = 0.005  # m, line-search resolution for reachable pull distance
     table_margin: float = 0.0  # m, pulled point stays this far inside workspace.table_bounds
     max_candidates: int = 80
+    # keep the knot away from the table edge
+    safe_margin: float = 0.10  # m, "safe box" = table_bounds shrunk by this
+    edge_penalty: float = 0.5  # cost per 10 cm the pull end point lies outside the safe box
+    recenter_cost: float = 0.0  # cost of a recenter move while the knot is outside the safe box
+    recenter_cost_idle: float = 9.0  # ... and while it is inside (last resort)
+    recenter_fraction: float = 0.8  # drag the knot this fraction of the way to the table center
+    recenter_lift: float = 0.01
     # blocking ("stop and choose a different move")
     block_radius: float = 0.02  # m, grasp locations within this are "the same"
     block_angle_deg: float = 20.0  # directions within this are "the same"
@@ -349,7 +366,7 @@ def undo_tuck_candidates(d: Diagram, cfg: Config, p: PlannerParams) -> list[Cand
             out_c = unit(g_xy - centroid)
             if np.linalg.norm(out_c) > 0:
                 dirs.append(("centroid", out_c, angle_deg(out_c, rev_tan)))
-            anchors = [("none", None)] + _anchor_options(d, t, s_g, rope_d, p)
+            anchors = [("none", None)] + (_anchor_options(d, t, s_g, rope_d, p) if seg == 0 else [])
             for dname, u, dev in dirs:
                 if np.linalg.norm(u) == 0 or float(np.dot(u, away)) < p.min_away_cos:
                     continue
@@ -379,7 +396,8 @@ def undo_tuck_candidates(d: Diagram, cfg: Config, p: PlannerParams) -> list[Cand
                                 + (p.anchored_penalty if a_xy is not None else p.unanchored_penalty)
                                 + 0.2 * abs(g_off - p.preferred_grasp_offset) / 0.015
                                 + 0.6 * (1.0 - coverage)
-                                + (0.15 if abs(lift - lifts[0]) > 1e-6 else 0.0))
+                                + (0.15 if abs(lift - lifts[0]) > 1e-6 else 0.0)
+                                + p.edge_penalty * outside_safe_box(ws, g_xy + dist * u, p) / 0.10)
                         move = Move(
                             pull=GraspSpec(xy=g_xy.copy(), s=float(s_g), arm=pull_arm),
                             direction=u.copy(), distance=float(dist), lift=float(lift),
@@ -426,6 +444,57 @@ def loosen_candidates(d: Diagram, cfg: Config, p: PlannerParams) -> list[Candida
                             speed=ctrl.pull_speed, label=f"loosen:arc{rank}")
                 out.append(Candidate(move=move, cost=float(cost), kind="loosen", info=dict(arc=(s0, s1))))
                 break  # one grasp point per arc and distance is enough
+    return out
+
+
+def outside_safe_box(ws: WorkspaceConfig, xy: np.ndarray, p: PlannerParams) -> float:
+    """How far (m) xy lies outside the table bounds shrunk by p.safe_margin (0 inside)."""
+    (x0, x1), (y0, y1) = ws.table_bounds
+    m = p.safe_margin
+    dx = max(x0 + m - xy[0], 0.0, xy[0] - (x1 - m))
+    dy = max(y0 + m - xy[1], 0.0, xy[1] - (y1 - m))
+    return float(np.hypot(dx, dy))
+
+
+def recenter_candidates(d: Diagram, cfg: Config, p: PlannerParams) -> list[Candidate]:
+    """Drag the knot back toward the table center when it sits near the table edge.
+
+    Unanchored tuck pulls drag the whole knot a little each time; near the edge
+    the next pulls get truncated by the table bounds (or reach) and stop making
+    progress. This move grasps the knot body on a top strand close to the knot
+    centroid and pulls it (lifted 1 cm) toward the middle of the table. It is
+    ranked first only while the knot centroid is outside the safe box; otherwise
+    it is a last resort.
+    """
+    ws, ctrl, rope_d = cfg.workspace, cfg.control, cfg.rope.diameter
+    if not d.crossings:
+        return []
+    centroid = knot_centroid(d)
+    off = outside_safe_box(ws, centroid, p)
+    (x0, x1), (y0, y1) = ws.table_bounds
+    center = np.array([(x0 + x1) / 2, (y0 + y1) / 2])
+    goal_d = float(np.linalg.norm(center - centroid))
+    if goal_d < 0.03:
+        return []
+    u = unit(center - centroid)
+    passes = [q[0] for q in d.passes()]
+    pts = []
+    for s_g in np.arange(passes[0], passes[-1], 0.01):
+        if grasp_clear(d, s_g, rope_d, p):
+            xy = d.point_at(s_g)[:2]
+            pts.append((float(np.linalg.norm(xy - centroid)), float(s_g), xy))
+    pts.sort(key=lambda x: x[0])
+    out = []
+    for _, s_g, g_xy in pts[:3]:
+        dist_goal = float(np.clip(p.recenter_fraction * goal_d, p.min_pull, 0.25))
+        asg = assign_arms(ws, g_xy, u, dist_goal, None, p)
+        if asg is None:
+            continue
+        pull_arm, _, dist = asg
+        cost = (p.recenter_cost if off > 0 else p.recenter_cost_idle) + 0.05 * len(out)
+        move = Move(pull=GraspSpec(xy=g_xy.copy(), s=s_g, arm=pull_arm), direction=u.copy(), distance=float(dist),
+                    lift=min(p.recenter_lift, ws.max_lift), anchor=None, speed=ctrl.pull_speed, label="recenter")
+        out.append(Candidate(move=move, cost=float(cost), kind="recenter", info=dict(off=off)))
     return out
 
 

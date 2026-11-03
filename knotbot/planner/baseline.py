@@ -46,6 +46,7 @@ from knotbot.planner.candidates import (
     end_tucks,
     is_knot_pattern,
     loosen_candidates,
+    recenter_candidates,
     spread_candidates,
     undo_tuck_candidates,
 )
@@ -75,6 +76,7 @@ class BaselinePlanner:
     name = "baseline"
     loosen_after_failures: Optional[int] = None  # None: never boost loosen moves (they tightened in sim)
     last_resort_cost = 8.0
+    max_recenters_in_row = 2
 
     def __init__(self, config: Config, params: Optional[PlannerParams] = None):
         self.config = config
@@ -147,6 +149,7 @@ class BaselinePlanner:
             # crossings; with more crossings it may cinch a misread knot, so it
             # only comes after the tuck moves.
             cands += spread_candidates(d, cfg, p, base_cost=-1.0 if n <= 2 else 6.0)
+        cands += recenter_candidates(d, cfg, p)
         cands.sort(key=lambda c: c.cost)
         return cands
 
@@ -165,6 +168,16 @@ class BaselinePlanner:
                 break  # a loosen attempt (any outcome) resets the count: back to tuck moves
             fails += 1
         all_cands = self.candidates(obs, fails)
+        recent_recenters = 0
+        for r in reversed(history):
+            if move_kind(r.move) != "recenter":
+                break
+            recent_recenters += 1
+        if recent_recenters >= self.max_recenters_in_row:
+            for c in all_cands:
+                if c.kind == "recenter":
+                    c.cost += self.params.recenter_cost_idle
+            all_cands.sort(key=lambda c: c.cost)
         cands = [c for c in all_cands if not self.is_blocked(c.move)]
         if not cands and all_cands:
             # Everything was tried recently. Never give up while crossings remain:
