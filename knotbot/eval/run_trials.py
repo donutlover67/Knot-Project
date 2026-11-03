@@ -63,7 +63,7 @@ def make_config(spec: TrialSpec) -> Config:
         cfg.control.max_moves = spec.max_moves
     for key, value in spec.overrides.items():
         section, name = key.split(".")
-        if section == "knot":  # generator parameters, handled in run_trial
+        if section in ("knot", "planner"):  # generator / planner parameters, handled in run_trial
             continue
         sub = getattr(cfg, section)
         if not hasattr(sub, name):
@@ -128,7 +128,10 @@ def run_trial(spec: TrialSpec) -> dict:
             perception = OraclePerception(cfg.rope, seed=spec.seed)
         else:
             perception = CameraPerception(cfg)
-        planner = BaselinePlanner(cfg)
+        from knotbot.planner.candidates import PlannerParams
+
+        planner_kw = {k.split(".")[1]: v for k, v in spec.overrides.items() if k.startswith("planner.")}
+        planner = BaselinePlanner(cfg, PlannerParams(**planner_kw) if planner_kw else None)
 
         def is_done(obs) -> bool:
             # The robot's own stop rule, on the PERCEIVED rope: both closures unknotted.
