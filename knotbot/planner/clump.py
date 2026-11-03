@@ -65,6 +65,14 @@ class ClumpParams:
     pulls_between_tests: int = 2  # strand pulls required after a failed end-pull test
     max_failed_end_tests: int = 3  # per episode
     max_consecutive_errors: int = 3  # ERROR results in a row end the episode
+    feed_r: float = 0.03  # m, loosening move: hold the rope this far from the knot center ...
+    feed_push: float = 0.02  # m, ... and push it this far into the knot
+    feed_force_limit: float = 5.0  # N, stop pushing above this (rope buckling / knot solid)
+    feeds_at_start: int = 3  # loosening moves before strand pulls when the knot looks tight
+    feed_after_stuck: int = 3  # strand pulls in a row that did not budge -> another loosening move
+    max_feeds: int = 0  # per episode. Off by default: on 12 tight dev knots it did not measurably help
+    # (10/12 with, 11/12 without, 40-move budget), and it needs the grippers to work close together.
+    tight_spread: float = 0.04  # m, crossing spots all within this of each other -> tight knot
     anchored: bool = True  # hold the knot with the other arm while pulling a strand (a tight knot
     # otherwise slides across the table as one lump instead of loosening)
     anchor_r_min: float = 0.025  # m, anchor on rope this far ...
@@ -199,6 +207,60 @@ class ClumpPlanner:
         yaw, z = grasp_pose(view, xy)
         return GraspSpec(xy=xy, s=0.0, arm=arm, yaw=yaw, z=z)
 
+    def knot_is_tight(self, view) -> bool:
+        """Crossing spots bunched together (or merged into one big spot) = a tight, ball-like knot."""
+        if not view.valid or not view.crossing_spots:
+            return False
+        xy = np.array([s_[0] for s_ in view.crossing_spots])
+        spread = float(max(np.linalg.norm(a - b) for a in xy for b in xy))
+        merged = any(area > self.p.single_crossing_max_area for _xy, area in view.crossing_spots)
+        return spread < self.p.tight_spread or (len(view.crossing_spots) <= 2 and merged)
+
+    def feed_points(self, view):
+        """Two points where the rope leaves the knot on (nearly) opposite sides, for a loosening move.
+        Returns (grasps (2, 2), yaws, center) or None."""
+        from knotbot.perception.clump_view import grasp_pose
+
+        p, ws = self.p, self.cfg.workspace
+        center = self.clump_center(view)
+        pts = view.points
+        rel = pts[:, :2] - center
+        dist = np.linalg.norm(rel, axis=1)
+        ring = np.nonzero((np.abs(dist - p.feed_r) < 0.006) & (pts[:, 2] < 1.5 * self.cfg.rope.diameter))[0]
+        if len(ring) < 4:
+            return None
+        ang = np.arctan2(rel[ring, 1], rel[ring, 0])
+        order = np.argsort(ang)
+        ring, ang = ring[order], ang[order]
+        # group points into rope exits (gaps larger than ~25 degrees separate them)
+        groups, cur = [], [0]
+        for k in range(1, len(ring)):
+            if ang[k] - ang[k - 1] > np.deg2rad(25):
+                groups.append(cur)
+                cur = []
+            cur.append(k)
+        groups.append(cur)
+        if len(groups) > 1 and (ang[0] + 2 * np.pi - ang[-1]) <= np.deg2rad(25):  # wrap-around
+            groups[0] = groups[-1] + groups[0]
+            groups.pop()
+        exits = [pts[ring[g], :2].mean(axis=0) for g in groups]
+        best, best_sep = None, np.deg2rad(110)
+        for i in range(len(exits)):
+            for j in range(i + 1, len(exits)):
+                u, v = exits[i] - center, exits[j] - center
+                sep = float(np.arccos(np.clip(u @ v / (np.linalg.norm(u) * np.linalg.norm(v)), -1, 1)))
+                if sep > best_sep:
+                    pair = np.array([exits[i], exits[j]])
+                    b0 = np.asarray(ws.arm_bases[0], float)
+                    if np.linalg.norm(pair[1] - b0) < np.linalg.norm(pair[0] - b0):
+                        pair = pair[::-1]
+                    if arm_can_reach(ws, 0, pair[0]) and arm_can_reach(ws, 1, pair[1]):
+                        best, best_sep = pair, sep
+        if best is None:
+            return None
+        yaws = [grasp_pose(view, q)[0] for q in best]
+        return best, yaws, center
+
     def wants_end_test(self, view) -> bool:
         """Geometry part of the end-test trigger (episode bookkeeping is in the loop)."""
         return (view.valid and len(view.ends) == 2 and view.n_crossings <= self.p.max_spots_for_test
@@ -317,15 +379,18 @@ class ClumpEpisodeResult:
     n_moves: int  # strand pulls + end-pull tests that touched the rope
     results: list = field(default_factory=list)  # MoveResult per strand pull
     end_tests: list = field(default_factory=list)  # EndPullResult per end-pull test
+    feeds: list = field(default_factory=list)  # FeedResult per loosening move
     termination: str = ""  # "done" | "max_moves" | "no_candidates" | "error"
     notes: str = ""
 
 
 def run_clump_episode(arms, perception, planner: ClumpPlanner, config: Config,
                       on_move: Optional[Callable] = None, on_end_test: Optional[Callable] = None,
-                      step_callback=None, max_moves: Optional[int] = None) -> ClumpEpisodeResult:
+                      step_callback=None, max_moves: Optional[int] = None,
+                      on_feed: Optional[Callable] = None) -> ClumpEpisodeResult:
     """Look -> (end-pull test | strand pull) -> repeat, until the rope is confirmed untied."""
     from knotbot.control.end_pull import end_pull_test
+    from knotbot.control.feed import feed_move
     from knotbot.control.pull_controller import execute_move
     from knotbot.perception.clump_view import clump_view
 
@@ -337,10 +402,12 @@ def run_clump_episode(arms, perception, planner: ClumpPlanner, config: Config,
     failed_tests = 0
     pulls_since_test = p.pulls_between_tests  # allow a test right away
     move_index = 0
+    feeds = 0
+    stuck_streak = 0  # strand pulls in a row that did not budge
 
     def _run_move(move: Move) -> bool:
         """Execute one move with logging; True if it touched the rope."""
-        nonlocal move_index, errors, pulls_since_test
+        nonlocal move_index, errors, pulls_since_test, stuck_streak
         try:
             result = execute_move(arms, move, config.control, step_callback)
         except BaseException as exc:  # log the move that tripped, then let the stop through
@@ -359,6 +426,8 @@ def run_clump_episode(arms, perception, planner: ClumpPlanner, config: Config,
         out.n_moves += 1
         pulls_since_test += 1
         errors = errors + 1 if result.status == MoveStatus.ERROR else 0
+        stuck_streak = stuck_streak + 1 if (result.status == MoveStatus.FORCE_LIMIT
+                                            and result.distance_pulled < p.stuck_distance) else 0
         return True
 
     while True:
@@ -416,6 +485,26 @@ def run_clump_episode(arms, perception, planner: ClumpPlanner, config: Config,
             else:
                 pulls_since_test = p.pulls_between_tests - 1  # one strand pull, then try again
             continue
+
+        # Loosen a tight knot by pushing rope into it from both sides: a few times at the start,
+        # and again whenever several strand pulls in a row did not budge.
+        if feeds < p.max_feeds and planner.knot_is_tight(view) and (
+                feeds < p.feeds_at_start or stuck_streak >= p.feed_after_stuck):
+            fp = planner.feed_points(view)
+            if fp is not None:
+                grasps, yaws, center = fp
+                fr = feed_move(arms, grasps, center, config.control, push=p.feed_push,
+                               force_limit=p.feed_force_limit, yaws=yaws)
+                feeds += 1
+                out.feeds.append(fr)
+                if on_feed is not None:
+                    on_feed(len(out.feeds) - 1, fr, arms)
+                if fr.status not in ("unreachable",):
+                    out.n_moves += 1
+                    stuck_streak = 0
+                    pulls_since_test = p.pulls_between_tests
+                    errors = errors + 1 if fr.status == "error" else 0
+                    continue
 
         moves = planner.propose(view, out.results)
         if view.n_crossings <= p.max_spots_for_test and len(view.ends) == 1:

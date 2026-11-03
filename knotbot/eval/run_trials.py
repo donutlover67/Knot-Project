@@ -221,8 +221,18 @@ def run_trial(spec: TrialSpec) -> dict:
                     name = k.split(".", 1)[1]
                     default = getattr(ClumpParams(), name)
                     clump_kw[name] = tuple(v) if isinstance(default, tuple) else type(default)(v)
+            feeds: list[dict] = []
+
+            def on_feed(i: int, fr, a) -> None:
+                after = _gt(a)
+                feeds.append({"index": i, "status": fr.status, "pushed": float(fr.pushed),
+                              "peak_force": float(fr.peak_force), "before": state["before"], "after": after,
+                              "change": _classify_change(state["before"], after)})
+                state["before"] = after
+
+            rec["feeds"] = feeds
             ep = run_clump_episode(arms, CameraPerception(cfg), ClumpPlanner(cfg, ClumpParams(**clump_kw)), cfg,
-                                   on_move=on_move,
+                                   on_feed=on_feed, on_move=on_move,
                                    on_end_test=on_end_test, step_callback=step_cb, max_moves=spec.max_moves)
             rec["end_tests"] = end_tests
         else:
