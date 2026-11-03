@@ -15,7 +15,10 @@
   `results` and `history` (so the planner blocks them) but do not count
   toward `n_moves` / `max_moves`.
 * An ERROR result (simulator unstable / hardware fault) ends the episode with
-  termination "error".
+  termination "error" if `arms.healthy()` is still False after the move's
+  release and settle, or after `max_errors` (3) ERROR results in a row.
+  Otherwise it counts as a failed move (the planner blocks it) and the loop
+  goes on.
 * `config.control.use_force_feedback` selects force-guarded or open-loop
   pulls; the planner is the same in both modes.
 """
@@ -69,7 +72,7 @@ def _observe(arms: ArmPair, perception: Perception, retries: int, counter: list[
 def run_episode(arms: ArmPair, perception: Perception, planner: Any, config: Config,
                 is_done: Optional[IsDone] = None, on_move: Optional[OnMove] = None,
                 max_moves: Optional[int] = None, *, capture_retries: int = 2,
-                step_callback=None) -> EpisodeResult:
+                step_callback=None, max_errors: int = 3) -> EpisodeResult:
     """Run one untying episode. `planner` needs `propose(obs, history) -> list[Move]`."""
     is_done = is_done or no_crossings
     max_moves = config.control.max_moves if max_moves is None else int(max_moves)
@@ -79,6 +82,7 @@ def run_episode(arms: ArmPair, perception: Perception, planner: Any, config: Con
     move_index = 0  # index passed to on_move (counts every attempt)
     obs: Optional[Observation] = None
     termination, notes = "", ""
+    n_errors = 0
 
     try:
         while True:
@@ -111,8 +115,15 @@ def run_episode(arms: ArmPair, perception: Perception, planner: Any, config: Con
                 termination, notes = "no_candidates", "every candidate was unreachable"
                 break
             if history[-1].status == MoveStatus.ERROR:
-                termination, notes = "error", history[-1].notes
-                break
+                n_errors += 1
+                # A transient fault (e.g. a brief simulated contact penetration)
+                # that has cleared is treated as a failed move; persistent or
+                # repeated faults end the episode.
+                if not arms.healthy() or n_errors >= max_errors:
+                    termination, notes = "error", history[-1].notes
+                    break
+            else:
+                n_errors = 0
     except Exception as exc:  # perception / planner crash: report, do not hide
         termination, notes = "error", f"exception: {type(exc).__name__}: {exc}"
 

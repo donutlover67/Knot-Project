@@ -50,7 +50,8 @@ from knotbot.planner.candidates import (
     undo_tuck_candidates,
 )
 
-BLOCKING_STATUSES = (MoveStatus.FORCE_LIMIT, MoveStatus.SLIP, MoveStatus.GRASP_FAILED, MoveStatus.UNREACHABLE)
+BLOCKING_STATUSES = (MoveStatus.FORCE_LIMIT, MoveStatus.SLIP, MoveStatus.GRASP_FAILED, MoveStatus.UNREACHABLE,
+                     MoveStatus.ERROR)
 
 
 @dataclass
@@ -72,7 +73,8 @@ def _progress_summary(d: Diagram) -> tuple[int, float]:
 
 class BaselinePlanner:
     name = "baseline"
-    loosen_after_failures = 2
+    loosen_after_failures: Optional[int] = None  # None: never boost loosen moves (they tightened in sim)
+    last_resort_cost = 8.0
 
     def __init__(self, config: Config, params: Optional[PlannerParams] = None):
         self.config = config
@@ -94,14 +96,15 @@ class BaselinePlanner:
                                  direction=np.asarray(move.direction, float)[:2].copy(),
                                  created_at=created_at, reason=reason))
 
-    def is_blocked(self, move: Move) -> bool:
+    def block_count(self, move: Move) -> int:
         p = self.params
         k = move_kind(move)
-        for b in self.blocks:
-            if (b.kind == k and np.linalg.norm(np.asarray(move.pull.xy)[:2] - b.xy) <= p.block_radius
-                    and angle_deg(move.direction, b.direction) <= p.block_angle_deg):
-                return True
-        return False
+        return sum(1 for b in self.blocks
+                   if b.kind == k and np.linalg.norm(np.asarray(move.pull.xy)[:2] - b.xy) <= p.block_radius
+                   and angle_deg(move.direction, b.direction) <= p.block_angle_deg)
+
+    def is_blocked(self, move: Move) -> bool:
+        return self.block_count(move) > 0
 
     def _ingest(self, history: list[MoveResult], summary: Optional[tuple[int, float]]) -> None:
         if len(history) < self._seen:  # a new episode with the same planner object
@@ -134,15 +137,16 @@ class BaselinePlanner:
         cands = undo_tuck_candidates(d, cfg, p)
         if is_knot_pattern(d):
             loosen = loosen_candidates(d, cfg, p)
-            if recent_tension_failures >= self.loosen_after_failures:
+            if self.loosen_after_failures is not None and recent_tension_failures >= self.loosen_after_failures:
                 for c in loosen:
                     c.cost -= 10.0
             cands += loosen
+            cands += spread_candidates(d, cfg, p, base_cost=self.last_resort_cost)
         else:
             # Not an overhand pattern: straightening is safe and fast for 1-2
             # crossings; with more crossings it may cinch a misread knot, so it
             # only comes after the tuck moves.
-            cands += spread_candidates(d, cfg, p, base_cost=-1.0 if n <= 2 else 2.5)
+            cands += spread_candidates(d, cfg, p, base_cost=-1.0 if n <= 2 else 6.0)
         cands.sort(key=lambda c: c.cost)
         return cands
 
@@ -160,6 +164,11 @@ class BaselinePlanner:
             if r.status not in (MoveStatus.FORCE_LIMIT, MoveStatus.SLIP) or move_kind(r.move) == "loosen":
                 break  # a loosen attempt (any outcome) resets the count: back to tuck moves
             fails += 1
-        cands = [c for c in self.candidates(obs, fails) if not self.is_blocked(c.move)]
+        all_cands = self.candidates(obs, fails)
+        cands = [c for c in all_cands if not self.is_blocked(c.move)]
+        if not cands and all_cands:
+            # Everything was tried recently. Never give up while crossings remain:
+            # re-propose, least-often-blocked first (the rope has changed since).
+            cands = sorted(all_cands, key=lambda c: (self.block_count(c.move), c.cost))
         self.last_candidates = cands[: self.params.max_candidates]
         return [c.move for c in self.last_candidates]

@@ -48,21 +48,32 @@ class PlannerParams:
 
     grasp_offsets: tuple = (0.04, 0.03, 0.055)  # m along rope, knot side of the last pass
     preferred_grasp_offset: float = 0.04
+    grasp_segments: int = 2  # free arcs (counted from the end) that may hold the pull grasp
+    grasp_pass_margin: float = 0.01  # m, grasp at least this far from the next pass inward
+    inner_segment_penalty: float = 0.5
     direction_offsets_deg: tuple = (0.0, 30.0, -30.0, 60.0, -60.0)  # around the reversed tangent
     min_away_cos: float = 0.2  # direction must point away from the crossing: cos(angle) >= this
-    pull_margin: float = 0.03  # m pulled beyond the tail length
+    pull_margin: float = 0.06  # m pulled beyond the tail length
+    unanchored_factor: float = 1.3  # unanchored pulls: factor * tail + margin (the knot drags along)
+    over_tail_penalty: float = 2.0  # cost for an end whose tail is the OVER strand at its last crossing
+    unanchored_penalty: float = 0.0  # sim: unanchored pulls loosen as well and never cause faults
+    anchored_penalty: float = 0.3
     min_pull: float = 0.03  # m, shorter candidate pulls are dropped
     crossing_clearance_diam: float = 1.5  # grasp >= this many rope diameters from any crossing
     strand_clearance_diam: float = 1.2  # grasp >= this many diameters from any other strand
     strand_window: float = 0.03  # m of own rope (each side) ignored by the strand clearance test
     allow_top_strand: bool = True  # accept grasps next to lower strands (gripper takes the top one)
     top_margin_diam: float = 0.5  # ... if this strand is higher than all near strands by this
-    anchor_offsets: tuple = (0.03, 0.045)  # m along the anchor strand
+    anchor_step: float = 0.015  # m, sampling of far-anchor positions
+    anchor_body_margin: float = 0.02  # m, anchors may sit this far outside the first/last pass
+    anchor_beyond_partner: float = 0.02  # m, anchors at least this far past the partner pass
+    max_anchors: int = 3
     anchor_slack_factor: float = 0.85  # rope between grippers may straighten to this fraction of its arc
     anchor_slack_margin: float = 0.01  # m
     gripper_min_sep: float = 0.035  # m, min xy distance between the two grippers (and pull path to anchor)
     lift_variants: tuple = (0.015, 0.05)  # extra lifts besides control.lift_height
     loosen_distances: tuple = (0.03, 0.05)
+    loosen_base_cost: float = 5.0  # fallback only (sim: rarely helped)
     loosen_arcs: int = 2  # how many longest interior arcs to try
     spread_end_offset: float = 0.03  # m from the rope end for spread grasps
     reach_step: float = 0.005  # m, line-search resolution for reachable pull distance
@@ -96,6 +107,7 @@ class EndTuck:
     s_prev: Optional[float]  # next pass further into the knot (None if only one pass)
     s_partner: float  # the other strand's arc length at that crossing
     tail_length: float
+    inward: tuple = ()  # (s, crossing_index) of all passes, from the end inward (inward[0] = last pass)
 
 
 # --------------------------------------------------------------- helpers ----
@@ -129,8 +141,9 @@ def end_tucks(d: Diagram) -> list[EndTuck]:
         c = d.crossings[ci]
         s_partner = c.under_s if is_over else c.over_s
         s_end = 0.0 if end == "A" else L
+        inward = tuple((q[0], q[1]) for q in (passes if end == "A" else passes[::-1]))
         out.append(EndTuck(end=end, sigma=sigma, s_end=s_end, s_c=s_c, crossing=ci, is_over=is_over,
-                           s_prev=s_prev, s_partner=s_partner, tail_length=abs(s_end - s_c)))
+                           s_prev=s_prev, s_partner=s_partner, tail_length=abs(s_end - s_c), inward=inward))
     return out
 
 
@@ -262,27 +275,43 @@ def assign_arms(ws: WorkspaceConfig, grasp_xy, direction, desired: float, anchor
 
 # ------------------------------------------------------- candidate kinds ----
 def _anchor_options(d: Diagram, t: EndTuck, s_g: float, rope_d: float, p: PlannerParams):
-    """(label, s_anchor) for anchors on the knot side: partner strand, then beyond previous pass."""
-    out = []
-    for off in p.anchor_offsets:
-        for sgn in (+1, -1):
-            s_a = t.s_partner + sgn * off
-            out.append(("partner", s_a))
-    if t.s_prev is not None:
-        for off in p.anchor_offsets:
-            out.append(("inner", t.s_prev - t.sigma * off))
-    good = []
+    """(label, s_anchor) anchors on the far half of the knot.
+
+    The anchor lies on the knot side of the grasp and BEYOND the partner pass
+    of the last crossing (seen from the grasp), i.e. on the other half of the
+    knot. Simulation showed anchors between the grasp and the partner pass (on
+    the loop the other strand runs through) just cinch that loop and stop at the
+    force limit after a few cm, while far anchors pin the knot body so the tail
+    is drawn through instead of the whole knot sliding across the table. The
+    arc between grasp and a far anchor is long, so the anchor does not limit
+    the pull.
+    """
+    passes = [q[0] for q in d.passes()]
+    body_lo, body_hi = passes[0] - p.anchor_body_margin, passes[-1] + p.anchor_body_margin
     g_xy = d.point_at(s_g)[:2]
-    for lab, s_a in out:
-        # stays on the knot side of the grasp (never in the tail being withdrawn)
-        if t.sigma * (s_a - s_g) >= 0:
-            continue
+    cands = []
+    # Grid anchored at the partner pass, so it does not depend on the centerline orientation.
+    k = 0
+    while True:
+        s_a = t.s_partner - t.sigma * (p.anchor_beyond_partner + k * p.anchor_step)
+        k += 1
+        if not (body_lo <= s_a <= body_hi):
+            break
         if not grasp_clear(d, s_a, rope_d, p):
             continue
-        if np.linalg.norm(d.point_at(s_a)[:2] - g_xy) < p.gripper_min_sep:
+        a_xy = d.point_at(s_a)[:2]
+        if np.linalg.norm(a_xy - g_xy) < p.gripper_min_sep:
             continue
-        good.append((lab, s_a))
-    return good
+        cands.append((abs(s_a - t.s_partner), float(s_a)))
+    cands.sort()
+    out, used = [], []
+    for _, s_a in cands:  # just past the partner pass first, spread >= 3 cm apart
+        if all(abs(s_a - u) >= 0.03 for u in used):
+            used.append(s_a)
+            out.append(("far", s_a))
+        if len(out) >= p.max_anchors:
+            break
+    return out
 
 
 def undo_tuck_candidates(d: Diagram, cfg: Config, p: PlannerParams) -> list[Candidate]:
@@ -292,16 +321,24 @@ def undo_tuck_candidates(d: Diagram, cfg: Config, p: PlannerParams) -> list[Cand
     centroid = knot_centroid(d)
     out: list[Candidate] = []
     for t in end_tucks(d):
-        c_xy = d.crossings[t.crossing].point
-        offsets = list(p.grasp_offsets)
-        if t.s_prev is not None:  # also try the middle of the free arc before the last pass
-            offsets.append(0.5 * abs(t.s_c - t.s_prev))
-        offsets = [o for i, o in enumerate(offsets) if all(abs(o - q) > 0.005 for q in offsets[:i])]
-        for g_off in offsets:
-            s_g = t.s_c - t.sigma * g_off
-            # stay between the last pass and the previous one
-            if t.s_prev is not None and t.sigma * (s_g - t.s_prev) <= 0:
-                continue
+        # Grasp positions: on the free arc just inside the last pass (segment 0) and,
+        # e.g. when the last two passes are too close together for a gripper, on the
+        # next free arc further in (segment 1, drawing the tail back through two passes).
+        grasps = []
+        for seg in range(min(p.grasp_segments, len(t.inward))):
+            s_near, ci_near = t.inward[seg]
+            s_far = t.inward[seg + 1][0] if seg + 1 < len(t.inward) else None
+            offsets = list(p.grasp_offsets)
+            if s_far is not None:
+                offsets.append(0.5 * abs(s_near - s_far))
+            offsets = [o for i, o in enumerate(offsets) if all(abs(o - q) > 0.005 for q in offsets[:i])]
+            for g_off in offsets:
+                s_g = s_near - t.sigma * g_off
+                if s_far is not None and t.sigma * (s_g - s_far) <= p.grasp_pass_margin:
+                    continue  # stay between the two passes
+                grasps.append((seg, g_off, s_g, ci_near, abs(t.s_end - s_near)))
+        for seg, g_off, s_g, ci_near, tail_eff in grasps:
+            c_xy = d.crossings[ci_near].point
             if not grasp_clear(d, s_g, rope_d, p):
                 continue
             g_xy = d.point_at(s_g)[:2]
@@ -312,13 +349,15 @@ def undo_tuck_candidates(d: Diagram, cfg: Config, p: PlannerParams) -> list[Cand
             out_c = unit(g_xy - centroid)
             if np.linalg.norm(out_c) > 0:
                 dirs.append(("centroid", out_c, angle_deg(out_c, rev_tan)))
-            desired = t.tail_length + p.pull_margin
             anchors = [("none", None)] + _anchor_options(d, t, s_g, rope_d, p)
             for dname, u, dev in dirs:
                 if np.linalg.norm(u) == 0 or float(np.dot(u, away)) < p.min_away_cos:
                     continue
                 for alab, s_a in anchors:
                     a_xy = d.point_at(s_a)[:2] if s_a is not None else None
+                    # Without an anchor part of the pull only drags the knot, so pull further.
+                    desired = (tail_eff + p.pull_margin if a_xy is not None
+                               else p.unanchored_factor * tail_eff + p.pull_margin)
                     for lift in lifts:
                         dist_goal = desired
                         if a_xy is not None:
@@ -333,10 +372,11 @@ def undo_tuck_candidates(d: Diagram, cfg: Config, p: PlannerParams) -> list[Cand
                         if a_xy is not None and point_segment_distance(a_xy, g_xy, g_xy + dist * u) < p.gripper_min_sep:
                             continue
                         coverage = dist / desired
-                        cost = (0.5 * t.tail_length / 0.10
+                        cost = (p.over_tail_penalty * float(t.is_over)
+                                + p.inner_segment_penalty * seg
+                                + 0.2 * t.tail_length / 0.10
                                 + 0.4 * dev / 30.0
-                                + (0.0 if a_xy is not None else 0.5)
-                                + (0.1 if alab == "inner" else 0.0)
+                                + (p.anchored_penalty if a_xy is not None else p.unanchored_penalty)
                                 + 0.2 * abs(g_off - p.preferred_grasp_offset) / 0.015
                                 + 0.6 * (1.0 - coverage)
                                 + (0.15 if abs(lift - lifts[0]) > 1e-6 else 0.0))
@@ -346,7 +386,7 @@ def undo_tuck_candidates(d: Diagram, cfg: Config, p: PlannerParams) -> list[Cand
                             anchor=(GraspSpec(xy=a_xy.copy(), s=float(s_a), arm=anchor_arm)
                                     if a_xy is not None else None),
                             speed=ctrl.pull_speed,
-                            label=f"undo_tuck:end{t.end}:{dname}:anchor={alab}:off={g_off:.3f}",
+                            label=f"undo_tuck:end{t.end}:{dname}:anchor={alab}:off={g_off:.3f}:seg{seg}",
                         )
                         out.append(Candidate(move=move, cost=float(cost), kind="undo_tuck", end=t.end,
                                              info=dict(s_c=t.s_c, crossing=t.crossing, tail=t.tail_length,
@@ -380,7 +420,7 @@ def loosen_candidates(d: Diagram, cfg: Config, p: PlannerParams) -> list[Candida
                 if asg is None:
                     continue
                 pull_arm, _, dist = asg
-                cost = 3.0 + 0.5 * rank + 0.2 * abs(s_g - mid) / max(s1 - s0, 1e-6) + 0.1 * (dist_goal != p.loosen_distances[0])
+                cost = p.loosen_base_cost + 0.5 * rank + 0.2 * abs(s_g - mid) / max(s1 - s0, 1e-6) + 0.1 * (dist_goal != p.loosen_distances[0])
                 move = Move(pull=GraspSpec(xy=g_xy.copy(), s=float(s_g), arm=pull_arm), direction=u.copy(),
                             distance=float(dist), lift=min(ctrl.lift_height, ws.max_lift), anchor=None,
                             speed=ctrl.pull_speed, label=f"loosen:arc{rank}")

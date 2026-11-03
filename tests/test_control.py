@@ -382,10 +382,16 @@ def test_episode_skips_unreachable_candidates_without_counting():
 
 
 def test_episode_stops_on_error():
-    arms = FakeArms(raise_after=5)
+    # persistent fault (arms unhealthy after the move): stop at once
+    arms = FakeArms(unhealthy_after=5)
     res = run_episode(arms, ScriptedPerception([KNOT]), FixedPlanner([make_move()]), cfg_with())
     assert res.termination == "error" and res.n_moves == 1
     assert arms.releases() == [1, 0]
+    # transient faults (healthy again afterwards): keep going, stop after 3 in a row
+    arms = FakeArms(raise_after=5)
+    res = run_episode(arms, ScriptedPerception([KNOT]), FixedPlanner([make_move()]), cfg_with())
+    assert res.termination == "error" and res.n_moves == 3
+    assert all(r.status == MoveStatus.ERROR for r in res.results)
 
 
 class KnotPerception(Perception):

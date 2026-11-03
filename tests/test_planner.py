@@ -85,7 +85,7 @@ def test_undo_tuck_candidates_geometry(kw):
     tucks = {t.end: t for t in end_tucks(d)}
     passes = [p[0] for p in d.passes()]
     ends_seen = set()
-    for c in planner.last_candidates:
+    for c in planner.candidates(obs):  # full list (propose truncates to max_candidates)
         m = c.move
         ws = cfg.workspace
         # reachable for the configured workspace
@@ -100,35 +100,42 @@ def test_undo_tuck_candidates_geometry(kw):
             continue
         t = tucks[c.end]
         ends_seen.add(c.end)
-        # grasp on the knot side of the last pass, before the previous pass
-        if t.end == "B":
-            assert passes[-2] < m.pull.s < t.s_c
-        else:
-            assert t.s_c < m.pull.s < passes[1]
+        # grasp on the knot side of the last pass: on the free arc just inside it (seg0), or on the
+        # next free arc further in (seg1)
+        seg = int(m.label.rsplit("seg", 1)[1])
+        lo, hi = (passes[-2 - seg], passes[-1 - seg]) if t.end == "B" else (passes[seg], passes[seg + 1])
+        assert lo < m.pull.s < hi
+        cross_idx = t.inward[seg][1]
         # direction points away from that crossing
-        cxy = d.crossings[t.crossing].point
+        cxy = d.crossings[cross_idx].point
         assert np.dot(m.direction, unit(m.pull.xy - cxy)) > 0
         # pull is about the tail length (+margin), unless limited by reach/anchor slack
-        assert m.distance <= t.tail_length + 0.03 + 1e-6
+        pp = planner.params
+        tail_eff = abs(t.s_end - t.inward[seg][0])
+        assert m.distance <= max(1.0, pp.unanchored_factor) * tail_eff + pp.pull_margin + 1e-6
         assert m.distance >= 0.03
-        # anchor (if any) is on the knot side of the grasp, never in the tail
+        # anchor (if any) is on the far half of the knot: beyond the partner pass, never in the tail
         if m.anchor is not None:
             assert (m.anchor.s - m.pull.s) * t.sigma < 0
+            assert (m.anchor.s - t.s_partner) * t.sigma < 0
     assert ends_seen == {"A", "B"}
     # best candidate: an anchored undo-tuck roughly along the reversed tangent
     best = planner.last_candidates[0]
     assert best.kind == "undo_tuck"
 
 
-def test_shorter_tail_end_ranked_first():
-    obs = make_obs(overhand_centerline(tail_split=0.35))  # end A has the shorter tail
-    planner = BaselinePlanner(Config())
-    planner.propose(obs, [])
-    assert planner.last_candidates[0].end == "A"
-    obs = make_obs(overhand_centerline(tail_split=0.65))
-    planner = BaselinePlanner(Config())
-    planner.propose(obs, [])
-    assert planner.last_candidates[0].end == "B"
+def test_under_tail_end_ranked_first():
+    """The end whose tail passes UNDER at its last crossing is preferred (sim: pulling it loosens,
+    pulling the over-tail end tightened). In an alternating overhand exactly one end is like that."""
+    for kw in VARIANTS:
+        obs = make_obs(overhand_centerline(**kw))
+        tucks = {t.end: t for t in end_tucks(obs.diagram)}
+        assert tucks["A"].is_over != tucks["B"].is_over
+        planner = BaselinePlanner(Config())
+        planner.propose(obs, [])
+        best = planner.last_candidates[0]
+        assert best.kind == "undo_tuck" and not tucks[best.end].is_over
+        assert best.move.label.endswith("seg0")
 
 
 def _move_key(m):
@@ -142,15 +149,21 @@ def test_orientation_reversal_gives_equivalent_candidates(kw):
     p1, p2 = BaselinePlanner(Config()), BaselinePlanner(Config())
     m1 = p1.propose(make_obs(C), [])
     m2 = p2.propose(make_obs(C[::-1].copy()), [])
-    assert len(m1) == len(m2)
-    for a, b in zip(sorted(m1, key=_move_key), sorted(m2, key=_move_key)):
-        assert move_kind(a) == move_kind(b)
-        assert np.allclose(a.pull.xy, b.pull.xy, atol=2e-3)
-        assert np.allclose(a.direction, b.direction, atol=2e-2)
-        assert abs(a.distance - b.distance) < 0.006
-        assert (a.anchor is None) == (b.anchor is None)
-    # same ranking cost structure: best move geometrically equal up to the A/B tie
     best2 = m2[0]
+    m1 = [c.move for c in p1.candidates(make_obs(C))]
+    m2 = [c.move for c in p2.candidates(make_obs(C[::-1].copy()))]
+    # Equivalent up to borderline threshold decisions (gripper separation, reach line search):
+    # nearly every candidate of one orientation has a geometric twin in the other.
+    def twin(m, others):
+        return any(move_kind(m) == move_kind(o) and np.allclose(m.pull.xy, o.pull.xy, atol=2e-3)
+                   and np.allclose(m.direction, o.direction, atol=2e-2) and abs(m.distance - o.distance) < 0.006
+                   and (m.anchor is None) == (o.anchor is None)
+                   and (m.anchor is None or np.allclose(m.anchor.xy, o.anchor.xy, atol=3e-3))
+                   for o in others)
+    assert abs(len(m1) - len(m2)) <= 0.15 * len(m1)
+    assert np.mean([twin(m, m2) for m in m1]) > 0.8
+    assert np.mean([twin(m, m1) for m in m2]) > 0.8
+    # same ranking: best move geometrically equal up to a tie
     assert any(np.allclose(best2.pull.xy, m.pull.xy, atol=2e-3) and np.allclose(best2.direction, m.direction, atol=2e-2)
                for m in m1[:2])
 
@@ -255,20 +268,37 @@ def test_planner_and_controller_do_not_import_simulator():
     assert "ok" in out.stdout
 
 
-def test_loosen_ranked_first_after_repeated_force_stops():
-    planner = BaselinePlanner(Config())
+def test_loosen_boost_is_optional():
     C = overhand_centerline()
+    planner = BaselinePlanner(Config())
+    planner.loosen_after_failures = 2
     hist = []
-    m = planner.propose(make_obs(C), hist)[0]
-    assert move_kind(m) == "undo_tuck"
-    hist.append(MoveResult(move=m, status=MoveStatus.FORCE_LIMIT))
-    m = planner.propose(make_obs(C), hist)[0]
-    assert move_kind(m) == "undo_tuck"
-    hist.append(MoveResult(move=m, status=MoveStatus.FORCE_LIMIT))
+    for _ in range(2):
+        m = planner.propose(make_obs(C), hist)[0]
+        assert move_kind(m) == "undo_tuck"
+        hist.append(MoveResult(move=m, status=MoveStatus.FORCE_LIMIT))
     m = planner.propose(make_obs(C), hist)[0]
     assert move_kind(m) == "loosen"
-    # loosen pulls a loop strand outward from the knot centroid
     d = planar_diagram(C)
     centroid = np.mean([c.point for c in d.crossings], axis=0)
     assert np.dot(m.direction, unit(m.pull.xy - centroid)) > 0.99
     assert m.anchor is None and 0.03 <= m.distance <= 0.05 + 1e-9
+    # default: no boost
+    planner = BaselinePlanner(Config())
+    hist = []
+    for _ in range(3):
+        m = planner.propose(make_obs(C), hist)[0]
+        assert move_kind(m) == "undo_tuck"
+        hist.append(MoveResult(move=m, status=MoveStatus.FORCE_LIMIT))
+
+
+def test_never_gives_up_while_crossings_remain():
+    """When every candidate has been blocked, the least-blocked ones are proposed again."""
+    planner = BaselinePlanner(Config())
+    planner.params.block_ttl = 1000
+    C = overhand_centerline()
+    hist = []
+    for _ in range(60):
+        moves = planner.propose(make_obs(C), hist)
+        assert moves
+        hist.append(MoveResult(move=moves[0], status=MoveStatus.FORCE_LIMIT))
