@@ -57,7 +57,7 @@ def fit_rigid_transform(src: np.ndarray, dst: np.ndarray) -> tuple[np.ndarray, n
     return R, t, rms
 
 
-def _check_spread(centered: np.ndarray, min_ratio: float = 0.05) -> None:
+def _check_spread(centered: np.ndarray, min_ratio: float = 0.2) -> None:
     """Reject point sets that are (nearly) collinear: the rotation about that line is
     then poorly determined, and small errors become large far from the points."""
     sv = np.linalg.svd(centered, compute_uv=False)
@@ -185,7 +185,9 @@ def camera_points_from_pixels(cam: CameraCalibration, uv: np.ndarray, depth: np.
 
 def calibrate_camera_pose(cam: CameraCalibration, marker_uv: np.ndarray, marker_depth: np.ndarray,
                           marker_table_xyz: np.ndarray) -> tuple[CameraCalibration, float]:
-    """Camera pose from >= 3 (better 4+) table markers seen in the image."""
+    """Camera pose from >= 4 well-spread table markers seen in the image."""
+    if len(np.atleast_2d(marker_table_xyz)) < 4:
+        raise ValueError("use at least 4 markers spread over the table")
     pc = camera_points_from_pixels(cam, marker_uv, marker_depth)
     R, t, rms = fit_rigid_transform(pc, marker_table_xyz)
     return CameraCalibration(cam.fx, cam.fy, cam.cx, cam.cy, cam.width, cam.height,
@@ -193,6 +195,8 @@ def calibrate_camera_pose(cam: CameraCalibration, marker_uv: np.ndarray, marker_
 
 
 def calibrate_arm_base(tool_points_arm: np.ndarray, marker_table_xyz: np.ndarray) -> tuple[Pose, float]:
-    """Arm base pose from the tool point touched onto >= 3 table markers."""
+    """Arm base pose from the tool point touched onto >= 4 well-spread table markers."""
+    if len(np.atleast_2d(marker_table_xyz)) < 4:
+        raise ValueError("use at least 4 markers spread over the arm's reach")
     R, t, rms = fit_rigid_transform(tool_points_arm, marker_table_xyz)
     return Pose(R.tolist(), t.tolist()), rms

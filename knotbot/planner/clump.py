@@ -61,12 +61,14 @@ class ClumpParams:
     end_test_fraction: float = 0.93  # ends must separate this far (fraction of rope length); a tight
     # overhand uses ~0.10-0.13 m of a 0.8 m rope, so a knotted rope cannot reach 0.93 L
     end_test_force_limit: float = 3.0  # N, lower than strand pulls: a failed test must not cinch hard
+    end_test_speed: float = 0.025  # m/s, slower than strand pulls: less force overshoot when a knot cinches
     pulls_between_tests: int = 2  # strand pulls required after a failed end-pull test
     max_failed_end_tests: int = 3  # per episode
     max_consecutive_errors: int = 3  # ERROR results in a row end the episode
     recenter_distance: float = 0.20  # m, longest drag toward the workspace middle in one move
     recenter_margin: float = 0.05  # m, drag an out-of-reach end this far past the reach limit
     expose_distance: float = 0.10  # m, drag of the only visible end, away from the clump
+    separate_distance: float = 0.10  # m, drag one end away from the other when they are too close
 
 
 @dataclass
@@ -102,6 +104,8 @@ class ClumpPlanner:
         ws = self.cfg.workspace
         (x0, x1), (y0, y1) = ws.table_bounds
         direction = direction / np.linalg.norm(direction)
+        if self.is_blocked(np.asarray(xy, float), direction):
+            return None
         end = xy + direction * distance
         if not (x0 <= end[0] <= x1 and y0 <= end[1] <= y1):
             return None
@@ -145,6 +149,15 @@ class ClumpPlanner:
         k = int(np.argmin(np.linalg.norm(view.points[:, :2] - centroid, axis=1)))
         return self._drag(view, view.points[k, :2], mid - centroid, min(dist, self.p.recenter_distance),
                           "recenter:middle")
+
+    def separate_ends_move(self, view) -> Optional[Move]:
+        """Ends too close to grab both (or the paths would cross): drag one end away from the other."""
+        if not view.valid or len(view.ends) != 2:
+            return None
+        e0, e1 = (np.asarray(e, float) for e in view.ends)
+        options = [self._drag(view, a, a - b, self.p.separate_distance, "separate_ends") for a, b in ((e0, e1), (e1, e0))]
+        options = [m for m in options if m is not None]
+        return options[0] if options else None
 
     def expose_end_move(self, view) -> Optional[Move]:
         """Only one end visible: drag it away from the clump so the rope straightens and the
@@ -255,6 +268,30 @@ def run_clump_episode(arms, perception, planner: ClumpPlanner, config: Config,
     failed_tests = 0
     pulls_since_test = p.pulls_between_tests  # allow a test right away
     move_index = 0
+
+    def _run_move(move: Move) -> bool:
+        """Execute one move with logging; True if it touched the rope."""
+        nonlocal move_index, errors, pulls_since_test
+        try:
+            result = execute_move(arms, move, config.control, step_callback)
+        except BaseException as exc:  # log the move that tripped, then let the stop through
+            partial = getattr(exc, "move_result", None)
+            if partial is not None:
+                out.results.append(partial)
+                if on_move is not None:
+                    on_move(move_index, None, partial, arms)
+            raise
+        out.results.append(result)
+        if on_move is not None:
+            on_move(move_index, None, result, arms)
+        move_index += 1
+        if result.status == MoveStatus.UNREACHABLE:
+            return False
+        out.n_moves += 1
+        pulls_since_test += 1
+        errors = errors + 1 if result.status == MoveStatus.ERROR else 0
+        return True
+
     while True:
         if out.n_moves >= max_moves:
             out.termination = "max_moves"
@@ -269,12 +306,19 @@ def run_clump_episode(arms, perception, planner: ClumpPlanner, config: Config,
                 out.termination, out.notes = "error", view.notes
                 return out
             continue
+        planner.ingest(out.results)  # blocks must be current for every kind of move below
 
         if (planner.wants_end_test(view) and failed_tests < p.max_failed_end_tests
                 and pulls_since_test >= p.pulls_between_tests):
-            test = end_pull_test(arms, view.ends, config.control, config.rope.length, config.rope.radius,
-                                 target_fraction=p.end_test_fraction, force_limit=p.end_test_force_limit,
-                                 end_yaws=view.end_yaws, step_callback=step_callback)
+            try:
+                test = end_pull_test(arms, view.ends, config.control, config.rope.length, config.rope.radius,
+                                     target_fraction=p.end_test_fraction, force_limit=p.end_test_force_limit,
+                                     end_yaws=view.end_yaws, speed=p.end_test_speed, step_callback=step_callback)
+            except BaseException as exc:  # log the test that tripped, then let the stop through
+                partial = getattr(exc, "end_pull_result", None)
+                if partial is not None and on_end_test is not None:
+                    on_end_test(len(out.end_tests), partial, arms)
+                raise
             touched = test.status not in ("unreachable", "unsafe")
             if test.untied:
                 after = clump_view(perception, arms.capture())
@@ -285,28 +329,23 @@ def run_clump_episode(arms, perception, planner: ClumpPlanner, config: Config,
             out.end_tests.append(test)
             if on_end_test is not None:
                 on_end_test(len(out.end_tests) - 1, test, arms)
-            if touched:
-                out.n_moves += 1
             if test.untied:
+                out.n_moves += 1
                 out.success, out.termination = True, "done"
                 return out
-            failed_tests += 1
-            pulls_since_test = 0
-            errors = errors + 1 if test.status == "error" else 0
-            if not touched:
-                # Ends out of reach (or unsafe to grab): drag the rope toward the middle, then retry.
-                pulls_since_test = p.pulls_between_tests - 1
-                move = planner.recenter_move(view) if test.status == "unreachable" else None
-                if move is not None:
-                    result = execute_move(arms, move, config.control, step_callback)
-                    out.results.append(result)
-                    if on_move is not None:
-                        on_move(move_index, None, result, arms)
-                    move_index += 1
-                    if result.status != MoveStatus.UNREACHABLE:
-                        out.n_moves += 1
-                        pulls_since_test = p.pulls_between_tests
-                        errors = errors + 1 if result.status == MoveStatus.ERROR else 0
+            if touched:
+                out.n_moves += 1
+                failed_tests += 1
+                pulls_since_test = 0
+                errors = errors + 1 if test.status == "error" else 0
+                continue
+            # Nothing was touched: fix the geometry first (ends out of reach -> drag across;
+            # ends too close or paths crossing -> drag one end away), then test again.
+            fix = planner.recenter_move(view) if test.status == "unreachable" else planner.separate_ends_move(view)
+            if fix is not None and _run_move(fix):
+                pulls_since_test = p.pulls_between_tests
+            else:
+                pulls_since_test = p.pulls_between_tests - 1  # one strand pull, then try again
             continue
 
         moves = planner.propose(view, out.results)
@@ -316,16 +355,8 @@ def run_clump_episode(arms, perception, planner: ClumpPlanner, config: Config,
                 moves = [expose] + moves
         touched = False
         for move in moves:
-            result = execute_move(arms, move, config.control, step_callback)
-            out.results.append(result)
-            if on_move is not None:
-                on_move(move_index, None, result, arms)
-            move_index += 1
-            if result.status != MoveStatus.UNREACHABLE:
+            if _run_move(move):
                 touched = True
-                out.n_moves += 1
-                pulls_since_test += 1
-                errors = errors + 1 if result.status == MoveStatus.ERROR else 0
                 break
         idle = 0 if touched else idle + 1
         if idle > 2:

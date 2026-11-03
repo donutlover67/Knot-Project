@@ -238,7 +238,7 @@ without recovery.
 - load-cell drift and lag, which may need 3 confirming samples or a lower limit;
 - the gripper's size, and whether it can pinch two strands;
 - arm tracking lag;
-- arm–arm collisions, where the only safeguard is a 3.5 cm keep-out around the anchor;
+- arm–arm collisions: the planner keeps a 3.5 cm keep-out around the anchor, and the real-hardware layer refuses any motion that brings the two tool points within `min_arm_separation` (arm links are not modelled);
 - real arm kinematics instead of reach disks;
 - how real rope slides on a real table.
 

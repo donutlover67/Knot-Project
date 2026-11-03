@@ -59,6 +59,13 @@ def _seg_point_distance(a: np.ndarray, b: np.ndarray, p: np.ndarray) -> float:
     return float(np.linalg.norm(a + t * ab - p))
 
 
+def _seg_seg_distance(a0: np.ndarray, a1: np.ndarray, b0: np.ndarray, b1: np.ndarray, n: int = 50) -> float:
+    """Approximate minimum distance between two 2D segments (dense sampling)."""
+    t = np.linspace(0.0, 1.0, n)[:, None]
+    pa = a0 + t * (a1 - a0)
+    return min(_seg_point_distance(b0, b1, p) for p in pa)
+
+
 def _back_off(arms: ArmPair, distance: float, speed: float) -> None:
     """Move both held ends `distance` toward each other to relieve tension before releasing."""
     p0, p1 = arms.gripper_position(0), arms.gripper_position(1)
@@ -78,12 +85,14 @@ def end_pull_test(arms: ArmPair, ends_xy: np.ndarray, ctrl: ControlConfig, rope_
                   force_limit: Optional[float] = None, end_yaws: Optional[Sequence[Optional[float]]] = None,
                   min_end_separation: float = 0.10, path_clearance: float = 0.08,
                   confirm_samples: int = 2, tare_samples: int = 3, backoff: float = 0.01,
-                  settle_steps: Optional[int] = None, step_callback=None) -> EndPullResult:
+                  speed: Optional[float] = None, settle_steps: Optional[int] = None,
+                  step_callback=None) -> EndPullResult:
     """Grab both ends, pull them apart, report whether the ends came apart without tension.
 
     `force_limit` defaults to `ctrl.force_limit`; it only applies with
-    `ctrl.use_force_feedback`. `end_yaws` are jaw angles for the two ends (same
-    order as `ends_xy`), or None.
+    `ctrl.use_force_feedback`. `speed` defaults to `ctrl.pull_speed`; a slower
+    pull overshoots the limit less when a knot cinches. `end_yaws` are jaw
+    angles for the two ends (same order as `ends_xy`), or None.
     """
     ends_in = np.asarray(ends_xy, float).reshape(2, 2)
     yaws_in = list(end_yaws) if end_yaws is not None else [None, None]
@@ -106,6 +115,9 @@ def end_pull_test(arms: ArmPair, ends_xy: np.ndarray, ctrl: ControlConfig, rope_
         if _seg_point_distance(p1_now, ends[1], ends[0]) < path_clearance:
             first_problem = first_problem or ("unsafe", "arm 1 would travel over arm 0's end")
             continue
+        if _seg_seg_distance(ends[0], g0[:2], ends[1], g1[:2]) < path_clearance:
+            first_problem = first_problem or ("unsafe", "the two pull paths would cross")
+            continue
         break
     else:
         return EndPullResult(False, first_problem[0], ends=ends_in, notes=first_problem[1])
@@ -114,6 +126,7 @@ def end_pull_test(arms: ArmPair, ends_xy: np.ndarray, ctrl: ControlConfig, rope_
 
     tol = max(2e-3, 1.5 * float(getattr(arms, "position_tolerance", 0.0)))
     held: list[int] = []
+    interrupted = False
     try:
         for arm in (0, 1):
             out = arms.grasp(arm, ends_xy[arm], yaw=yaws[arm])
@@ -132,8 +145,9 @@ def end_pull_test(arms: ArmPair, ends_xy: np.ndarray, ctrl: ControlConfig, rope_
             return float(np.linalg.norm(np.asarray(arms.read_force(a).vector, float) - tare[a]))
 
         goals = (g0, g1)
-        speed = ctrl.pull_speed
+        speed = ctrl.pull_speed if speed is None else float(speed)
         over = 0
+        recent: list = []  # gripper positions over the last steps (to detect a settled deadband)
         path = np.linalg.norm(g0[:2] - ends_xy[0]) + np.linalg.norm(g1[:2] - ends_xy[1]) + 2 * lift
         max_steps = int(3 * path / (speed * arms.control_period)) + 200
         for k in range(max_steps):
@@ -158,13 +172,29 @@ def end_pull_test(arms: ArmPair, ends_xy: np.ndarray, ctrl: ControlConfig, rope_
                     res.status = "force_limit"
                     _back_off(arms, backoff, speed)
                     return res
-            if np.linalg.norm(p0 - g0) <= tol and np.linalg.norm(p1 - g1) <= tol:
+            recent = (recent + [(p0, p1)])[-20:]
+            settled = (len(recent) == 20 and max(np.linalg.norm(recent[0][0] - p0),
+                                                 np.linalg.norm(recent[0][1] - p1)) < 3e-4)
+            arrive = 3 * tol if settled else tol  # a servo deadband can stop a few mm short
+            if np.linalg.norm(p0 - g0) <= arrive and np.linalg.norm(p1 - g1) <= arrive:
                 res.untied, res.status = True, "passed"
                 return res
         res.status = "stalled"
         return res
+    except Exception as exc:
+        try:
+            exc.end_pull_result = res  # so the caller can still log the test that tripped
+        except AttributeError:
+            pass
+        raise
+    except BaseException as exc:  # KeyboardInterrupt: stop now, no cleanup motion
+        interrupted = True
+        stop = getattr(arms, "emergency_stop", None)
+        if stop is not None:
+            stop(f"interrupted: {type(exc).__name__}")
+        raise
     finally:
-        for arm in held:
+        for arm in (held if not interrupted else []):
             arms.release(arm)  # a latched real rig makes this a no-op
         if held and arms.healthy():
             for _ in range(settle_steps if settle_steps is not None else int(ctrl.settle_time / arms.control_period)):

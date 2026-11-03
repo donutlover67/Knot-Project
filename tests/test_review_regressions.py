@@ -249,3 +249,141 @@ def test_fit_rotation_recovers_sensor_mounting():
     assert np.allclose(R2, R, atol=1e-7) and err < 1e-6
     with pytest.raises(ValueError):
         fit_rotation(np.array([[1.0, 0, 0], [2.0, 0, 0]]), np.array([[1.0, 0, 0], [2.0, 0, 0]]))
+
+
+# ---------------------------------------------------------------- second review pass
+def _knot_camera(seed=2):
+    from knotbot.perception.synthetic import overhand_curve, render_rope_scene
+
+    frame = render_rope_scene(overhand_curve(seed), Config(), seed=seed)
+    return MockCamera((frame.rgb, np.nan_to_num(frame.depth)))
+
+
+# N1: Ctrl-C in the middle of a pull stops at once (no cleanup motion).
+def test_ctrl_c_mid_pull_stops_without_further_motion():
+    holder = {"armed": True}
+
+    def force():
+        rig = holder["rig"]
+        if holder["armed"] and rig.is_holding(0) and rig.gripper_position(0)[2] > 0.02:
+            holder["armed"] = False
+            holder["n_at_interrupt"] = [len(a.commands) for a in rig.arms]
+            raise KeyboardInterrupt
+        return np.zeros(3)
+
+    rig = mock_rig(load_force=[force, None])
+    holder["rig"] = rig
+    with pytest.raises(KeyboardInterrupt):
+        execute_move(rig, _pull(), rig.cfg.control)
+    assert [len(a.commands) for a in rig.arms] == holder["n_at_interrupt"]
+    assert not rig.healthy() and rig.grippers[0].events[-1] == "open"
+
+
+# N1 + N3 + finding 1 end to end: the trial protocol prompts, resets, and logs the move that tripped.
+def test_trial_protocol_handles_safety_stop_and_logs_the_trip(tmp_path):
+    import csv
+    import json
+
+    from knotbot.run_robot import run_trials
+
+    holder = {}
+
+    def force_of(arm):
+        def force():
+            rig = holder["rig"]
+            lifted = rig.is_holding(arm) and rig.gripper_position(arm)[2] > 0.02
+            return np.array([0.0, 40.0 if lifted and not holder.get("cleared") else 0.0, 0.0])
+        return force
+
+    rig = mock_rig(camera=_knot_camera(), load_force=[force_of(0), force_of(1)])
+    holder["rig"] = rig
+    prompts = []
+
+    def ask(prompt):
+        prompts.append(prompt)
+        if prompt.startswith("SAFETY STOP"):
+            holder["cleared"] = True
+        return "n" if "untied" in prompt else ""
+
+    rows = run_trials(rig, rig.cfg, tmp_path, n=1, max_moves=2, ask=ask)
+    assert any(p.startswith("SAFETY STOP") for p in prompts)
+    assert rig.healthy()  # reset after the operator's check
+    assert rows[0]["termination"] == "safety_stop"
+    log = json.loads((tmp_path / rows[0]["log"].split("/")[-1] / "episode.json").read_text())
+    assert log["events"] and log["events"][-1]["kind"] == "strand_pull"
+    assert "safety stop" in log["events"][-1]["notes"]
+    assert log["events"][-1]["peak_tension"] > rig.cfg.control.force_limit  # last reading before the trip
+    assert list(csv.reader((tmp_path / "trials.csv").open()))[1][7] == "safety_stop"
+
+
+# N2: ends too close together -> drag one end away (untouched tests don't count as failures).
+def test_close_ends_get_separated():
+    from knotbot.perception.clump_view import ClumpView
+    from knotbot.planner.clump import ClumpPlanner
+
+    xs = np.linspace(-0.15, 0.15, 300)
+    pts = np.c_[xs, np.zeros_like(xs), np.full_like(xs, 0.010)]
+    view = ClumpView(points=pts, ends=np.array([[0.02, 0.0], [-0.03, 0.0]]), rope_radius=0.005)
+    m = ClumpPlanner(Config()).separate_ends_move(view)
+    assert m is not None and m.label == "separate_ends"
+    other = np.array([-0.03, 0.0]) if np.allclose(m.pull.xy, [0.02, 0.0]) else np.array([0.02, 0.0])
+    assert float(m.direction @ (m.pull.xy - other)) > 0  # away from the other end
+
+
+# N5: a servo deadband larger than the position tolerance no longer trips the rig.
+def test_deadband_with_default_tolerance_completes():
+    rig = mock_rig()
+    for a in rig.arms:
+        a.deadband = 0.003
+    res = execute_move(rig, _pull(), rig.cfg.control)
+    assert res.status.value == "completed", res.notes
+    assert rig.healthy()
+
+
+# N6: crossing pull paths are detected.
+def test_crossing_paths_detected():
+    from knotbot.control.end_pull import _seg_seg_distance
+
+    assert _seg_seg_distance(np.array([0, 0.0]), np.array([1, 1.0]), np.array([0, 1.0]), np.array([1, 0.0])) < 0.03
+    assert _seg_seg_distance(np.array([0, 0.0]), np.array([1, 0.0]), np.array([0, 0.5]), np.array([1, 0.5])) > 0.49
+
+
+# N7: recovery drags respect blocked strands.
+def test_drags_respect_blocks():
+    from knotbot.perception.clump_view import ClumpView
+    from knotbot.planner.clump import Block, ClumpPlanner
+
+    xs = np.linspace(-0.15, 0.15, 300)
+    view = ClumpView(points=np.c_[xs, np.zeros_like(xs), np.full_like(xs, 0.010)],
+                     ends=np.array([[0.15, 0.0]]), rope_radius=0.005)
+    planner = ClumpPlanner(Config())
+    assert planner.expose_end_move(view) is not None
+    planner.blocks.append(Block(np.array([0.15, 0.0]), None))
+    assert planner.expose_end_move(view) is None
+
+
+# N8: a grasp without a jaw angle still sets a defined wrist angle.
+def test_default_jaw_angle_is_commanded():
+    rig = mock_rig()
+    assert rig.grasp(0, np.array([-0.1, 0.0])).success
+    assert np.isclose(rig.arms[0].jaw_angles[-1], rig.gcfg.default_jaw_yaw)
+
+
+# N9: calibration needs >= 4 well-spread markers.
+def test_calibration_needs_enough_spread_markers():
+    from knotbot.hardware.calibration import calibrate_arm_base
+
+    three = np.array([[0, 0, 0], [0.2, 0, 0], [0, 0.2, 0]], float)
+    with pytest.raises(ValueError, match="at least 4"):
+        calibrate_arm_base(three, three)
+    thin = np.array([[0, 0, 0], [0.1, 0.006, 0], [0.2, 0.0, 0], [0.3, 0.006, 0]], float)  # spread ratio ~0.06
+    with pytest.raises(ValueError, match="collinear"):
+        calibrate_arm_base(thin, thin)
+
+
+# 19: the clump planner refuses oracle perception.
+def test_clump_planner_requires_camera():
+    from knotbot.eval.run_trials import TrialSpec, run_trial
+
+    rec = run_trial(TrialSpec(seed=1, perception="oracle", planner="clump", max_moves=1))
+    assert rec["status"] == "exception" and "camera" in rec["error"]

@@ -243,9 +243,12 @@ def execute_move(arms: ArmPair, move: Move, ctrl: ControlConfig,
     except Exception as exc:  # hardware driver / simulator fault
         status = MoveStatus.ERROR
         notes.append(f"exception: {type(exc).__name__}: {exc}")
-    except BaseException as exc:  # KeyboardInterrupt etc.: clean up, then re-raise
+    except BaseException as exc:  # KeyboardInterrupt etc.: stop NOW (no cleanup motion), then re-raise
         status, pending = MoveStatus.ERROR, exc
         notes.append(f"interrupted: {type(exc).__name__}")
+        stop = getattr(arms, "emergency_stop", None)
+        if stop is not None:
+            stop(f"interrupted: {type(exc).__name__}")  # latches: the cleanup below then moves nothing
 
     # ---------------------------------------------- distance, lower, release
     try:
@@ -306,5 +309,9 @@ def execute_move(arms: ArmPair, move: Move, ctrl: ControlConfig,
     result.steps = steps
     result.notes = "; ".join(n for n in notes if n)
     if pending is not None:
+        try:
+            pending.move_result = result  # so the caller can still log the move that tripped
+        except AttributeError:
+            pass
         raise pending
     return result

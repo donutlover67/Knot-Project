@@ -63,6 +63,8 @@ class GraspConfig:
     descend_speed: float = 0.03  # m/s
     park: Sequence = ((-0.40, -0.28, 0.12), (0.40, -0.28, 0.12))  # table frame, out of the camera's way
     position_tolerance: float = 0.002  # m, set to the arms' repeatability
+    deadband_tolerance: float = 0.006  # m, a settled arm this close to its goal counts as arrived
+    default_jaw_yaw: float = np.pi / 2  # rad, table frame, used when a grasp gives no jaw angle
     lower_force_rise: float = 2.0  # N, release: stop lowering when tension rises this much
     lower_max_drop: float = 0.06  # m, release: never lower further than this before opening
 
@@ -239,10 +241,18 @@ class RealArmPair(ArmPair):
         start = self._setpoint[arm] if self._setpoint[arm] is not None else self.gripper_position(arm)
         speed = min(speed, self.safety.max_speed)
         budget = float(np.linalg.norm(goal - start)) / speed + self.safety.move_timeout_margin
+        settle_window = max(5, int(round(0.2 / self.control_period)))
+        history: list[np.ndarray] = []
         for _ in range(int(np.ceil(budget / self.control_period)) + 1):
-            if (self._setpoint[arm] is not None and np.allclose(self._setpoint[arm], goal)
-                    and np.linalg.norm(self.gripper_position(arm) - goal) <= self.position_tolerance):
+            pos = self.gripper_position(arm)
+            at_goal = self._setpoint[arm] is not None and np.allclose(self._setpoint[arm], goal)
+            err = float(np.linalg.norm(pos - goal))
+            if at_goal and err <= self.position_tolerance:
                 return
+            history = (history + [pos])[-settle_window:]
+            if (at_goal and len(history) == settle_window and err <= self.gcfg.deadband_tolerance
+                    and float(np.linalg.norm(history[0] - pos)) < 1e-4):
+                return  # servo deadband: stopped a little short and no longer moving
             self.step_toward(arm, goal, speed)
         self._trip(f"arm {arm} did not reach {np.round(goal, 3).tolist()} within {budget:.1f} s")
 
@@ -309,12 +319,13 @@ class RealArmPair(ArmPair):
         self._grip(arm, "open")
         p = self.gripper_position(arm)
         self._move_to(arm, np.r_[p[:2], max(self.gcfg.approach_height, float(p[2]))], self.gcfg.descend_speed)
-        if yaw is not None:
-            base_yaw = float(np.arctan2(self.calib.arms[arm].R[1][0], self.calib.arms[arm].R[0][0]))
-            try:
-                self.arms[arm].set_jaw_angle(float(yaw) - base_yaw)
-            except Exception as exc:
-                self._trip(f"arm {arm} wrist rotation failed: {type(exc).__name__}: {exc}")
+        if yaw is None:
+            yaw = self.gcfg.default_jaw_yaw  # always command a defined wrist angle
+        base_yaw = float(np.arctan2(self.calib.arms[arm].R[1][0], self.calib.arms[arm].R[0][0]))
+        try:
+            self.arms[arm].set_jaw_angle(float(yaw) - base_yaw)
+        except Exception as exc:
+            self._trip(f"arm {arm} wrist rotation failed: {type(exc).__name__}: {exc}")
         self._travel(arm, xy, z_grasp, self.gcfg.travel_speed)
         self._grip(arm, "close")
         self.hold()
