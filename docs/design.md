@@ -47,6 +47,22 @@ pull loop runs in `control/`, so the stop rule is identical in simulation and on
 
 ## 3. Simulator
 
+> **Update: the default rope physics is now position-based dynamics (`sim/pbd.py`), not MuJoCo.**
+> The project owner's target is a tight, ball-like overhand knot. MuJoCo's capsule-chain cable could
+> not hold one. MuJoCo scales constraint stiffness by body mass, and with gram-weight rope segments a
+> tightening knot's contacts gave way below about 1 N, so the strands passed through each other.
+>
+> Settings tried and rejected:
+> - smaller timesteps (down to 0.25 ms), stiffer contacts, the Newton solver, more segments, and
+>   bend/twist/damping changes: the knot was still lost below 2 N;
+> - a 100× heavier rope with 100× weaker gravity: it held the knot to 20 N, but produced false
+>   load-cell readings of 35–90 N on a plain drag, plus drift after release;
+> - MuJoCo's flex cable: it stretched 27% at 0.13 N.
+>
+> The PBD rope (section 3b) holds tight knots to 50 N. The MuJoCo rope is kept for comparison
+> (`config.sim.engine = "mujoco"`), and MuJoCo is still used to render the camera images. The
+> MuJoCo notes below describe the old engine.
+
 - **MuJoCo 3.17**, `composite type="cable"` with the `mujoco.elasticity.cable` plugin
   (bending and twisting stiffness, straight rest shape: soft rope with little memory).
   No technical reason was found to use another engine.
@@ -323,3 +339,61 @@ See `docs/hardware.md` for bring-up. Design points:
   each result. Output is a CSV plus a per-episode folder with every frame and every force trace.
 - **Independent review.** The hardware layer was reviewed by an independent agent. Every finding
   has a regression test in `tests/test_review_regressions.py`.
+
+## 3b. PBD rope physics (`sim/pbd.py`, `sim/pbd_simulator.py`), the default
+
+- **Rope model.** 81 particles 1 cm apart, about one diameter, for a 0.8 m rope. Each 20 ms control
+  period runs 40 substeps of 0.5 ms with 10 solver iterations. The inner loops are compiled with
+  numba: about 0.1 ms per substep, or 0.19 s of computing per simulated second.
+- **Each solver iteration:**
+  1. Weak bending.
+  2. An exact solve for link lengths over the whole chain (tridiagonal Newton step), with XPBD
+     compliance from the rope's axial stiffness EA (`rope.axial_stiffness`, default 2000 N, about 1%
+     stretch at 20 N).
+  3. The grippers.
+  4. Rope–rope contacts: every pair of segments at least 3 apart along the rope is kept one
+     diameter apart, with Coulomb friction.
+  5. Table contact, with friction.
+
+  Contacts run after the chain solve. With the chain solve last, a jammed knot was crushed through
+  itself above about 25 N.
+- **Grippers.** Each gripper holds a particle through a stiff spring (`workspace.grip_stiffness`,
+  default 2000 N/m). This stands in for the rope squashing in the jaws and a cheap arm flexing. The
+  load-cell force is that spring's force. Without this give (rigid grip and unstretchable rope), a
+  strand going taut against the anchor jumped from 1 N to past 25 N within one control period, so no
+  force limit could react. With it, tension builds over several periods, as on hardware.
+- **Measured behaviour** (tests in `tests/test_pbd.py`):
+  - drag force 0.237 N against μmg = 0.235 N;
+  - no drift after release;
+  - tight overhand knots stay knotted to 50 N, with strands at least 8.9 mm apart;
+  - no pass-through on hard drags;
+  - rope stretch matches EA;
+  - the camera image matches the camera model.
+- **Bending.** Bending is very weak (`sim.pbd_bend = 0.001`). At 0.005 and above, released tight knots
+  sprang open, and some untied themselves. A real cotton knot does not do that.
+- **Uncalibrated until measured on the real rope:** EA, grip stiffness, bending, and both frictions
+  (project plan, item 1).
+
+## 3c. Tight knots for the trials (`knots/tighten.py`)
+
+Each knot is made the way a person makes one:
+1. Generate a loose overhand knot and let it settle.
+2. Pull both tails outward along themselves until the tension reaches `tighten_force`
+   (default 10 N).
+3. Ease off by 2 cm, then lower the ends and release. Lowering while still taut crushed the knot.
+4. Drag each tail into a loose curve.
+5. Rotate and shift the whole rope so it fits on the table.
+
+The knot then uses 13–15 cm of rope, against 30–45 cm for a loose one, and it stays tight with
+nothing touching it. Trials use this format by default (`TrialSpec.knot = "tight"`).
+
+## 3d. Findings on tight knots that matter for the hardware
+
+- **A tight knot slides as one lump** when a single strand is pulled. It has to be **held by the
+  second arm** (an anchor on the rope just outside the knot, opposite the pull) for a pull to work
+  the knot loose. The clump planner now anchors every strand pull (`ClumpParams.anchored`).
+- **Both arms must reach the knot.** With bases 0.9 m apart and 0.6 m reach, both arms can reach
+  only a strip about 30 cm wide in the middle. When the knot is outside it, the planner first drags
+  the knot into the strip. The hardware layout should make this shared area as large as possible.
+- **The force limit now acts.** With 5 N, pulls stop at the limit and never slip, but a tight knot
+  often needs more than 5 N to work loose. See `results.md` for the limit sweep.
