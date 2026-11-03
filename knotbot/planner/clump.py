@@ -65,6 +65,12 @@ class ClumpParams:
     pulls_between_tests: int = 2  # strand pulls required after a failed end-pull test
     max_failed_end_tests: int = 3  # per episode
     max_consecutive_errors: int = 3  # ERROR results in a row end the episode
+    anchored: bool = True  # hold the knot with the other arm while pulling a strand (a tight knot
+    # otherwise slides across the table as one lump instead of loosening)
+    anchor_r_min: float = 0.025  # m, anchor on rope this far ...
+    anchor_r_max: float = 0.08  # ... to this far from the clump center,
+    anchor_min_cos: float = -0.3  # on the side opposite the pull (cos(angle to pull) at most this),
+    anchor_min_sep: float = 0.05  # m, and at least this far from the pull grasp (two grippers)
     recenter_distance: float = 0.20  # m, longest drag toward the workspace middle in one move
     recenter_margin: float = 0.05  # m, drag an out-of-reach end this far past the reach limit
     expose_distance: float = 0.10  # m, drag of the only visible end, away from the clump
@@ -170,6 +176,29 @@ class ClumpPlanner:
             return None
         return self._drag(view, e, away, self.p.expose_distance, "expose_end")
 
+    def anchor_for(self, view, center: np.ndarray, grasp_xy: np.ndarray, direction: np.ndarray,
+                   arm: int) -> Optional[GraspSpec]:
+        """Where `arm` should hold the rope so a pull from `grasp_xy` along `direction` works the
+        knot instead of dragging it: rope just outside the knot, on the opposite side."""
+        from knotbot.perception.clump_view import grasp_pose
+
+        p, ws = self.p, self.cfg.workspace
+        pts = view.points
+        rel = pts[:, :2] - center
+        dist = np.linalg.norm(rel, axis=1)
+        cos = (rel @ direction) / np.maximum(dist, 1e-9)
+        ok = ((dist >= p.anchor_r_min) & (dist <= p.anchor_r_max) & (cos <= p.anchor_min_cos)
+              & (np.linalg.norm(pts[:, :2] - grasp_xy, axis=1) >= p.anchor_min_sep)
+              & (pts[:, 2] < 1.5 * self.cfg.rope.diameter))  # rope lying on the table, not on the knot
+        idx = [i for i in np.nonzero(ok)[0] if arm_can_reach(ws, arm, pts[i, :2])]
+        if not idx:
+            return None
+        # most opposite to the pull, then closest to the knot
+        best = min(idx, key=lambda i: (round(float(cos[i]), 1), float(dist[i])))
+        xy = pts[best, :2].copy()
+        yaw, z = grasp_pose(view, xy)
+        return GraspSpec(xy=xy, s=0.0, arm=arm, yaw=yaw, z=z)
+
     def wants_end_test(self, view) -> bool:
         """Geometry part of the end-test trigger (episode bookkeeping is in the loop)."""
         return (view.valid and len(view.ends) == 2 and view.n_crossings <= self.p.max_spots_for_test
@@ -229,17 +258,57 @@ class ClumpPlanner:
                 arms_ok = [k for k in (0, 1) if arm_can_reach(ws, k, xy) and arm_can_reach(ws, k, end)]
                 if not arms_ok:
                     continue
-                arm = min(arms_ok, key=lambda k: np.linalg.norm(xy - np.asarray(ws.arm_bases[k])))
+                arms_ok.sort(key=lambda k: np.linalg.norm(xy - np.asarray(ws.arm_bases[k])))
+                arm, anchor = arms_ok[0], None
+                if p.anchored:
+                    for k in arms_ok:  # the other arm holds the knot; swap roles if that is what works
+                        anchor = self.anchor_for(view, center, xy, d, 1 - k)
+                        if anchor is not None:
+                            arm = k
+                            break
+                    if anchor is None:
+                        continue  # no safe anchor for this pull: try another direction or strand
                 yaw, z = grasp_pose(view, xy, float(q[2]))
                 moves.append(Move(pull=GraspSpec(xy=xy, s=0.0, arm=arm, yaw=yaw, z=z), direction=d,
-                                  distance=p.pull_distance, lift=min(p.lift, ws.max_lift), anchor=None,
+                                  distance=p.pull_distance, lift=min(p.lift, ws.max_lift), anchor=anchor,
                                   speed=self.cfg.control.pull_speed,
-                                  label=f"clump:h={1000 * q[2]:.0f}mm:turn={np.rad2deg(a):+.0f}"))
+                                  label=f"clump:h={1000 * q[2]:.0f}mm:turn={np.rad2deg(a):+.0f}"
+                                        + (":anchored" if anchor is not None else "")))
                 break  # best untried direction for this spot
+        if not moves and p.anchored:
+            # No anchored pull is possible. If the knot is outside the strip both arms can reach,
+            # drag the knot into it first (a tight knot slides as one lump when one strand is
+            # pulled). Otherwise fall back to unanchored pulls.
+            both = arm_can_reach(ws, 0, center) and arm_can_reach(ws, 1, center)
+            if not both:
+                m = self.recenter_knot_move(view, center)
+                if m is not None:
+                    return [m]
+            self.p.anchored = False
+            try:
+                moves = self.propose(view, history)
+            finally:
+                self.p.anchored = True
+            return moves
         if not moves and self.blocks:
             # Everything nearby is blocked: the rope has changed since; forget the oldest half.
             self.blocks = self.blocks[len(self.blocks) // 2:]
         return moves
+
+    def recenter_knot_move(self, view, center: np.ndarray) -> Optional[Move]:
+        """Drag the knot toward the middle between the arm bases, where both arms can work on it."""
+        ws = self.cfg.workspace
+        mid = 0.5 * (np.asarray(ws.arm_bases[0], float) + np.asarray(ws.arm_bases[1], float))
+        d = mid - center
+        dist = float(np.linalg.norm(d))
+        if dist < 0.02:
+            return None
+        pts = view.points
+        near = np.linalg.norm(pts[:, :2] - center, axis=1) < 0.02
+        if not near.any():
+            return None
+        k = np.nonzero(near)[0][int(np.argmax(pts[near, 2]))]  # top strand at the knot
+        return self._drag(view, pts[k, :2], d, min(dist, self.p.recenter_distance), "recenter:knot")
 
 
 @dataclass

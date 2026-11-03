@@ -25,6 +25,7 @@ class RopeConfig:
     joint_damping: float = 5e-4
     friction_table: float = 0.5  # rope on table (sliding)
     friction_rope: float = 0.6  # rope on rope (sliding); key for knot behaviour
+    axial_stiffness: float = 2000.0  # N (EA): ~1% stretch at 20 N, typical of soft cotton (guess)
     color_rgba: tuple = (0.10, 0.25, 0.85, 1.0)  # blue rope ...
 
     @property
@@ -80,6 +81,7 @@ class WorkspaceConfig:
     position_noise: float = 0.003  # m, std of gripper placement error
     grasp_capture_radius: float = 0.012  # m, rope must be this close to grasp
     grip_slip_force: float = 25.0  # N, rope slips out of the gripper above this
+    grip_stiffness: float = 2000.0  # N/m, rope squashing in the jaws + arm flex (guess: 2 N per mm)
     grasp_miss_prob: float = 0.03  # chance a grasp closes on nothing
     table_bounds: tuple = ((-0.40, 0.40), (-0.30, 0.30))  # xy region the rope may occupy
 

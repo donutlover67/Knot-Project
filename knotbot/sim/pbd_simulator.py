@@ -46,7 +46,8 @@ class PBDRopeSim:
             raise ValueError(f"initial centerline length {L:.3f} m differs from rope length {rc.length:.3f} m by > 5%")
         self.rope = PBDRope(pts, length=L, radius=rc.radius, mass=rc.mass, spacing=sc.pbd_spacing, h=sc.pbd_timestep,
                             iters=sc.pbd_iterations, mu_table=rc.friction_table, mu_rope=rc.friction_rope,
-                            k_bend=sc.pbd_bend, damping=sc.pbd_damping)
+                            k_bend=sc.pbd_bend, damping=sc.pbd_damping, axial_stiffness=rc.axial_stiffness,
+                            grip_stiffness=config.workspace.grip_stiffness)
         self._time = 0.0
         self._mocap = [rm.park_position(config, a).astype(float) for a in (0, 1)]
         self._move = [None, None]  # (start, goal, substeps done) while a pinned gripper moves

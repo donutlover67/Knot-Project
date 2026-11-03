@@ -48,9 +48,9 @@ def test_drag_force_matches_friction_and_points_back():
     steady = F[len(F) // 2:]
     expected = cfg.rope.friction_table * cfg.rope.mass * 9.81
     assert np.median(steady[:, 0]) == pytest.approx(expected, rel=0.25)  # +x: back toward the rope
-    # The first substep accelerates the whole rope from rest to 5 cm/s at once (m*dv/h, about 4.8 N
-    # for 0.5 ms, which the 30 ms load-cell filter reduces to under 0.1 N); after that, no spikes.
-    assert np.abs(F[4:, 0]).max() < 1.5 * expected
+    # The compliant grip spreads the start of the pull: a short overshoot like static friction
+    # breaking loose, then steady sliding. No large spike.
+    assert np.abs(F[:, 0]).max() < 3 * expected
     X0 = sim.rope_centerline()
     sim.detach(0)
     sim.settle(1.0)
@@ -69,7 +69,7 @@ def test_rope_does_not_stretch_while_dragged_and_overload_shows_as_force():
     # grippers must exceed the slip limit (the arm layer then lets go), not the rope stretch silently.
     sim.attach(1, n - 2, 1.0)
     F = []
-    _move(sim, 0, np.array([-0.01, 0.0, 0.0]), 0.05, F)
+    _move(sim, 0, np.array([-0.05, 0.0, 0.0]), 0.05, F)  # grips + rope give about 0.7 N per mm
     assert max(np.linalg.norm(f) for f in F) > cfg.workspace.grip_slip_force
 
 
@@ -127,7 +127,8 @@ def test_tight_overhand_holds_at_50N(seed):
     assert r.knotted
     assert r.knot_core_length < 0.2  # tight: the knot now uses little rope
     assert sim.min_nonadjacent_distance() > 0.8 * cfg.rope.diameter
-    assert sim.rope_length() == pytest.approx(cfg.rope.length, rel=0.02)  # ~1% stretch at 50 N
+    # the rope stretches as its axial stiffness says: 50 N / EA 2000 N = 2.5%
+    assert sim.rope_length() == pytest.approx(cfg.rope.length * (1 + 50.0 / cfg.rope.axial_stiffness), rel=0.01)
 
 
 def test_strands_cannot_pass_through_each_other():

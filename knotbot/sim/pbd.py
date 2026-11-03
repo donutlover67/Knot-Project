@@ -13,8 +13,10 @@ geometrically:
 * every pair of non-neighbouring segments is kept at least one diameter apart
   (capsule-capsule projection) with rope-rope Coulomb friction;
 * the table is a z >= radius constraint with Coulomb friction;
-* grippers pin particles to kinematic targets, and the force on a gripper is
-  the constraint impulse on its particle divided by h^2.
+* a gripper holds a particle through a stiff spring (rope squashing in the jaws,
+  arm flexing) and the rope stretches slightly (axial stiffness EA), so tension
+  builds over several control periods instead of jumping, as on real hardware;
+  the force on a gripper is that spring's force.
 
 Substeps are small (relative motion per substep is far below the diameter), so
 strands cannot jump through each other between checks. Validated in
@@ -108,7 +110,7 @@ def broadphase(x, reach):
 
 
 @njit(cache=True)
-def _chain_project(p, w, l0, newton, pins, force, h, nrm, C, a, b, c, lam, cp, dp):
+def _chain_project(p, w, l0, newton, pins, force, h, nrm, C, a, b, c, lam, cp, dp, alpha_t, lam_tot):
     n = p.shape[0]
     m = n - 1
     ih2 = 1.0 / (h * h)
@@ -124,9 +126,9 @@ def _chain_project(p, w, l0, newton, pins, force, h, nrm, C, a, b, c, lam, cp, d
             nrm[k, 2] = ez * il
             C[k] = L - l0
         for k in range(m):
-            # tiny compliance (1e-8 m/N, i.e. 1e8 N/m per link) keeps the system solvable when the
-            # rope is pulled perfectly straight between two pins; stretch at 20 N is 0.2 micrometres
-            b[k] = w[k] + w[k + 1] + 1e-8 * ih2
+            # XPBD compliance of one link (alpha_t = link compliance / h^2): the rope stretches a
+            # little under tension, as cotton does, and the system stays solvable when pulled straight
+            b[k] = w[k] + w[k + 1] + alpha_t
             if k > 0:
                 a[k] = -w[k] * (nrm[k, 0] * nrm[k - 1, 0] + nrm[k, 1] * nrm[k - 1, 1] + nrm[k, 2] * nrm[k - 1, 2])
             else:
@@ -141,14 +143,16 @@ def _chain_project(p, w, l0, newton, pins, force, h, nrm, C, a, b, c, lam, cp, d
                 c[k] = 0.0
                 C[k] = 0.0
         cp[0] = c[0] / b[0]
-        dp[0] = -C[0] / b[0]
+        dp[0] = (-C[0] - alpha_t * lam_tot[0]) / b[0]
         for k in range(1, m):
             den = b[k] - a[k] * cp[k - 1]
             cp[k] = c[k] / den
-            dp[k] = (-C[k] - a[k] * dp[k - 1]) / den
+            dp[k] = (-C[k] - alpha_t * lam_tot[k] - a[k] * dp[k - 1]) / den
         lam[m - 1] = dp[m - 1]
         for k in range(m - 2, -1, -1):
             lam[k] = dp[k] - cp[k] * lam[k + 1]
+        for k in range(m):
+            lam_tot[k] += lam[k]
         for i in range(n):
             ix = 0.0
             iy = 0.0
@@ -174,8 +178,13 @@ def _chain_project(p, w, l0, newton, pins, force, h, nrm, C, a, b, c, lam, cp, d
 
 
 @njit(cache=True)
-def substep(x, v, w, pins, pin_pos, ci, cj, h, iters, l0, r, g, mu_table, mu_rope, k_bend, damping):
-    """Advance one substep in place. Returns the force (2, 3) the rope exerts on each pinned particle."""
+def substep(x, v, w, pins, pin_pos, ci, cj, h, iters, l0, r, g, mu_table, mu_rope, k_bend, damping,
+            link_compliance, grip_compliance):
+    """Advance one substep in place. Returns the force (2, 3) the rope exerts on each gripper.
+
+    A gripper holds its particle through a stiff spring (compliance `grip_compliance`, m/N),
+    standing in for the rope squashing in the jaws and the arm flexing. Links stretch with
+    compliance `link_compliance` (m/N per link)."""
     n = x.shape[0]
     m = n - 1
     D = 2.0 * r
@@ -191,12 +200,11 @@ def substep(x, v, w, pins, pin_pos, ci, cj, h, iters, l0, r, g, mu_table, mu_rop
         p[i, 0] = x[i, 0] + h * v[i, 0]
         p[i, 1] = x[i, 1] + h * v[i, 1]
         p[i, 2] = x[i, 2] + h * v[i, 2]
-    for aa in range(2):
-        if pins[aa] >= 0:
-            p[pins[aa], 0] = pin_pos[aa, 0]
-            p[pins[aa], 1] = pin_pos[aa, 1]
-            p[pins[aa], 2] = pin_pos[aa, 2]
     force = np.zeros((2, 3))
+    lam_tot = np.zeros(m)
+    lam_grip = np.zeros((2, 3))
+    alpha_link = link_compliance / (h * h)
+    alpha_grip = grip_compliance / (h * h)
     nrm = np.empty((m, 3))
     Cb = np.empty(m)
     ab = np.empty(m)
@@ -228,7 +236,16 @@ def substep(x, v, w, pins, pin_pos, ci, cj, h, iters, l0, r, g, mu_table, mu_rop
                 p[i + 2, 2] -= w[i + 2] * f_ * ez
         # Exact inextensibility first, contacts last: under high tension the chain solve must not
         # get the final word, or it pushes strands back into each other inside a jammed knot.
-        _chain_project(p, w, l0, 2, pins, force, h, nrm, Cb, ab, bb, cb_, lamb, cpb, dpb)
+        _chain_project(p, w, l0, 2, pins, force, h, nrm, Cb, ab, bb, cb_, lamb, cpb, dpb, alpha_link, lam_tot)
+        for aa in range(2):  # grippers: compliant attachment of a particle to its target (XPBD)
+            i = pins[aa]
+            if i < 0:
+                continue
+            for k in range(3):
+                Ck = p[i, k] - pin_pos[aa, k]
+                dl = (-Ck - alpha_grip * lam_grip[aa, k]) / (w[i] + alpha_grip)
+                p[i, k] += w[i] * dl
+                lam_grip[aa, k] += dl
         for cc in range(nc):  # rope-rope contact with friction
             i = ci[cc]
             j = cj[cc]
@@ -304,6 +321,10 @@ def substep(x, v, w, pins, pin_pos, ci, cj, h, iters, l0, r, g, mu_table, mu_rop
         for k in range(3):
             v[i, k] = (p[i, k] - x[i, k]) * ih
             x[i, k] = p[i, k]
+    for aa in range(2):  # reaction on the gripper: the rope pulls it toward the held particle
+        if pins[aa] >= 0:
+            for k in range(3):
+                force[aa, k] = -lam_grip[aa, k] / (h * h)
     return force
 
 
@@ -312,6 +333,7 @@ class PBDRope:
 
     def __init__(self, points: np.ndarray, length: float, radius: float, mass: float, spacing: float,
                  h: float, iters: int, mu_table: float, mu_rope: float, k_bend: float, damping: float,
+                 axial_stiffness: float = 2000.0, grip_stiffness: float = 2000.0,
                  g: float = 9.81, broadphase_every: int = 8):
         P = np.asarray(points, float)
         s = np.r_[0, np.cumsum(np.linalg.norm(np.diff(P, axis=0), axis=1))]
@@ -328,6 +350,8 @@ class PBDRope:
         self.h, self.iters, self.r, self.g = h, iters, radius, g
         self.mu_table, self.mu_rope, self.k_bend, self.damping = mu_table, mu_rope, k_bend, damping
         self.broadphase_every = broadphase_every
+        self.link_compliance = self.l0 / axial_stiffness  # m/N per link (EA in N)
+        self.grip_compliance = 1.0 / grip_stiffness  # m/N
         self.force = np.zeros((2, 3))
         self._ci = self._cj = None
         self._k = 0
@@ -337,16 +361,11 @@ class PBDRope:
         return len(self.x)
 
     def pin(self, arm: int, idx: int) -> None:
+        """Attach gripper `arm` to particle `idx` (through the compliant grip)."""
         self.pins[arm] = idx
-        self.w[idx] = 0.0
-        self.v[idx] = 0.0
         self.pin_pos[arm] = self.x[idx]
 
     def unpin(self, arm: int) -> None:
-        idx = self.pins[arm]
-        if idx >= 0:
-            self.w[idx] = 1.0 / self.m
-            self.v[idx] = 0.0
         self.pins[arm] = -1
 
     def substep(self) -> np.ndarray:
@@ -357,9 +376,7 @@ class PBDRope:
             self._ci, self._cj = broadphase(self.x, reach)
         self._k += 1
         f = substep(self.x, self.v, self.w, self.pins, self.pin_pos, self._ci, self._cj, self.h, self.iters,
-                    self.l0, self.r, self.g, self.mu_table, self.mu_rope, self.k_bend, self.damping)
-        for a in range(2):
-            if self.pins[a] >= 0:  # the pinned particle's own weight also hangs on the gripper
-                f[a, 2] -= self.m * self.g
+                    self.l0, self.r, self.g, self.mu_table, self.mu_rope, self.k_bend, self.damping,
+                    self.link_compliance, self.grip_compliance)
         self.force = f
         return f
