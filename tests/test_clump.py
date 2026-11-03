@@ -38,14 +38,32 @@ def _result(move, status, pulled):
     return MoveResult(move=move, status=status, distance_pulled=pulled, peak_tension=6.0)
 
 
-def test_strand_that_doesnt_budge_is_blocked_and_replaced():
+def test_strand_that_doesnt_budge_is_replaced_by_a_different_strand():
     planner = ClumpPlanner(Config())
     first = planner.propose(_view(), [])[0]
     history = [_result(first, MoveStatus.FORCE_LIMIT, 0.005)]  # stopped by force after 5 mm
-    second = planner.propose(_view(), history)[0]
-    same_spot = np.linalg.norm(second.pull.xy - first.pull.xy) < planner.p.block_radius
-    same_dir = float(second.direction @ first.direction) > np.cos(np.deg2rad(planner.p.block_angle_deg))
-    assert not (same_spot and same_dir)
+    for m in planner.propose(_view(), history):
+        assert np.linalg.norm(m.pull.xy - first.pull.xy) >= planner.p.block_radius  # not the same strand
+
+
+def test_slip_blocks_only_that_direction():
+    planner = ClumpPlanner(Config())
+    first = planner.propose(_view(), [])[0]
+    second = planner.propose(_view(), [_result(first, MoveStatus.SLIP, 0.03)])[0]
+    assert np.allclose(second.pull.xy, first.pull.xy)  # same strand ...
+    assert float(second.direction @ first.direction) < np.cos(np.deg2rad(planner.p.block_angle_deg))  # ... new way
+
+
+def test_grasp_pose_is_across_the_rope():
+    from knotbot.perception.clump_view import grasp_pose
+
+    xs = np.linspace(-0.05, 0.05, 200)
+    pts = np.c_[xs, 0.3 * xs, np.full_like(xs, 0.010)]  # straight rope along direction (1, 0.3)
+    v = ClumpView(points=pts, rope_radius=0.005)
+    yaw, z = grasp_pose(v, np.array([0.0, 0.0]))
+    along = np.array([1.0, 0.3]) / np.linalg.norm([1.0, 0.3])
+    assert abs(np.cos(yaw) * along[0] + np.sin(yaw) * along[1]) < 1e-6  # jaws close across the rope
+    assert np.isclose(z, 0.005)
 
 
 def test_strand_that_moved_is_not_blocked():
@@ -54,7 +72,7 @@ def test_strand_that_moved_is_not_blocked():
     planner.propose(_view(), [_result(first, MoveStatus.FORCE_LIMIT, 0.05)])  # moved 5 cm, then stopped
     assert planner.blocks == []
     planner.propose(_view(), [_result(first, MoveStatus.FORCE_LIMIT, 0.05), _result(first, MoveStatus.SLIP, 0.0)])
-    assert len(planner.blocks) == 1
+    assert len(planner.blocks) == 1 and planner.blocks[0].direction is not None
 
 
 def test_all_blocked_forgets_oldest_half():

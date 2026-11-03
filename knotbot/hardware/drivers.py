@@ -33,6 +33,12 @@ class ArmDriver(ABC):
         """
 
     @abstractmethod
+    def set_jaw_angle(self, angle: float) -> None:
+        """Rotate the wrist so the jaws close along `angle` (rad, in the arm base frame's
+        xy plane, from its +x axis). Blocks until done. Angles differing by pi are the
+        same jaw orientation; the driver may use whichever is closer."""
+
+    @abstractmethod
     def stop(self) -> None:
         """Stop all motion now (hold position)."""
 
@@ -70,7 +76,11 @@ class RGBDCameraDriver(ABC):
 
     @abstractmethod
     def capture(self) -> tuple[np.ndarray, np.ndarray]:
-        """(rgb uint8 HxWx3, depth float32 HxW in meters along the optical axis; 0 or NaN = no data)."""
+        """(rgb uint8 HxWx3, depth float32 HxW in meters along the optical axis; 0 or NaN = no data).
+
+        Images must be rectified (lens distortion removed) and depth registered
+        to the color image: the calibration uses an ideal pinhole model.
+        """
 
 
 class Clock(ABC):

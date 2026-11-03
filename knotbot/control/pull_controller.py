@@ -60,7 +60,7 @@ import numpy as np
 
 from knotbot.config import ControlConfig
 from knotbot.core.types import Move, MoveResult, MoveStatus, PullStep
-from knotbot.hardware.base import ArmPair
+from knotbot.hardware.base import ArmPair, SafetyStop
 
 StepCallback = Callable[[ArmPair, int], None]
 
@@ -99,13 +99,20 @@ def execute_move(arms: ArmPair, move: Move, ctrl: ControlConfig,
                  force_confirm_samples: int = 2, backoff: float = 0.01, tare: bool = True,
                  tare_samples: int = 3, min_pull: float = 0.03,
                  position_tolerance: float = 0.001, lower_force_limit: float = 2.0) -> MoveResult:
-    """Run one move on `arms`. Never raises for hardware faults: they become ERROR results.
+    """Run one move on `arms`.
+
+    Ordinary hardware/simulator exceptions become ERROR results. A `SafetyStop`
+    (hard limit tripped; the hardware has already stopped and opened its
+    grippers) and BaseExceptions such as KeyboardInterrupt are re-raised after
+    the best-effort cleanup, so the caller and the operator always see them.
 
     Every gripper that was asked to grasp is released before returning, on
-    every path (success, force stop, slip, failed grasp, exception).
+    every other path (success, force stop, slip, failed grasp, exception).
     """
     ws = arms.workspace
     dt = float(arms.control_period)
+    position_tolerance = max(float(position_tolerance), float(getattr(arms, "position_tolerance", 0.0)))
+    pending: Optional[BaseException] = None  # re-raised after cleanup
     notes: list[str] = []
     result = MoveResult(move=move, status=MoveStatus.ERROR)
 
@@ -189,7 +196,7 @@ def execute_move(arms: ArmPair, move: Move, ctrl: ControlConfig,
             if arm is None:
                 continue
             grasped.append(arm)
-            out = arms.grasp(arm, np.asarray(spec.xy, float)[:2])
+            out = arms.grasp(arm, np.asarray(spec.xy, float)[:2], yaw=spec.yaw, z=spec.z)
             if not out.success:
                 raise _Stop(MoveStatus.GRASP_FAILED, f"arm {arm} grasp failed: {out.reason}")
         p0 = np.asarray(arms.gripper_position(pull_arm), float)
@@ -230,9 +237,15 @@ def execute_move(arms: ArmPair, move: Move, ctrl: ControlConfig,
     except _Stop as stop:
         status = stop.status
         notes.append(stop.note)
+    except SafetyStop as exc:
+        status, pending = MoveStatus.ERROR, exc
+        notes.append(f"safety stop: {exc}")
     except Exception as exc:  # hardware driver / simulator fault
         status = MoveStatus.ERROR
         notes.append(f"exception: {type(exc).__name__}: {exc}")
+    except BaseException as exc:  # KeyboardInterrupt etc.: clean up, then re-raise
+        status, pending = MoveStatus.ERROR, exc
+        notes.append(f"interrupted: {type(exc).__name__}")
 
     # ---------------------------------------------- distance, lower, release
     try:
@@ -241,7 +254,7 @@ def execute_move(arms: ArmPair, move: Move, ctrl: ControlConfig,
     except Exception:
         pass
     try:
-        if (pull_arm in grasped and status in (MoveStatus.COMPLETED, MoveStatus.FORCE_LIMIT)
+        if (pending is None and pull_arm in grasped and status in (MoveStatus.COMPLETED, MoveStatus.FORCE_LIMIT)
                 and arms.healthy() and arms.is_holding(pull_arm)):
             pos = np.asarray(arms.gripper_position(pull_arm), float)
             xy = pos[:2] - (backoff * direction if status == MoveStatus.FORCE_LIMIT else 0.0)
@@ -262,19 +275,28 @@ def execute_move(arms: ArmPair, move: Move, ctrl: ControlConfig,
                     # descending here and let the gripper open (guarded placement).
                     notes.append(f"lowering stopped at {t_low:.1f} N")
                     break
+    except SafetyStop as exc:
+        pending = pending or exc
+        notes.append(f"safety stop while lowering: {exc}")
     except Exception as exc:
         notes.append(f"lowering failed: {type(exc).__name__}: {exc}")
     # Pull arm first: the pulled strand relaxes while the anchor still pins the knot.
     for arm in sorted(grasped, key=lambda a: a != pull_arm):
         try:
             arms.release(arm)
+        except SafetyStop as exc:
+            pending = pending or exc
+            status = MoveStatus.ERROR
         except Exception as exc:
             notes.append(f"release arm {arm} failed: {type(exc).__name__}: {exc}")
             status = MoveStatus.ERROR
-    if grasped:
+    if grasped and pending is None:
         try:
             for _ in range(int(round(ctrl.settle_time / dt))):
                 arms.hold()
+        except SafetyStop as exc:
+            pending = exc
+            status = MoveStatus.ERROR
         except Exception as exc:
             notes.append(f"settle failed: {type(exc).__name__}: {exc}")
             status = MoveStatus.ERROR
@@ -283,4 +305,6 @@ def execute_move(arms: ArmPair, move: Move, ctrl: ControlConfig,
     result.peak_tension = float(peak)
     result.steps = steps
     result.notes = "; ".join(n for n in notes if n)
+    if pending is not None:
+        raise pending
     return result

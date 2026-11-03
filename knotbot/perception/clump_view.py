@@ -6,14 +6,20 @@ From one RGB-D frame:
     than `stack_height` rope diameters above the table),
   * the rope's free ends: end points of the rope's skeleton.
 
-A knot cannot be drawn with fewer than 3 crossings, so seeing at most 2
-crossing spots means the rope might be untied. That is confirmed physically by
-pulling the two ends apart (`knotbot.control.end_pull`).
+A crossing spot is a connected region of rope on rope. It is NOT the same as
+a crossing: crossings close together merge into one spot (a tight knot can be
+a single spot). The planner therefore uses spot count AND spot size to decide
+when to try the end-pull test, and always confirms with that physical test.
+
+Grasp poses: `grasp_pose(view, xy)` gives the jaw angle (perpendicular to the
+local rope direction, estimated from nearby rope points at the same height)
+and the height of the rope centerline there.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Optional
 
 import numpy as np
 from scipy import ndimage as ndi
@@ -28,12 +34,48 @@ class ClumpView:
     points: np.ndarray  # (N, 3): world x, y and rope-top height above the table (m)
     crossing_spots: list = field(default_factory=list)  # [(xy (2,), area_m2)]
     ends: np.ndarray = field(default_factory=lambda: np.zeros((0, 2)))  # (k, 2) world xy
+    end_yaws: list = field(default_factory=list)  # jaw angle per end (rad) or None
+    rope_radius: float = 0.005
     valid: bool = True
     notes: str = ""
 
     @property
     def n_crossings(self) -> int:
         return len(self.crossing_spots)
+
+
+def rope_axis(points: np.ndarray, xy: np.ndarray, top_height: float, radius: float = 0.012,
+              layer: float = 0.004) -> Optional[float]:
+    """Direction (rad) of the rope through `xy`, from rope points within `radius` whose
+    top height is within `layer` of `top_height` (same strand layer). None if unclear."""
+    if points is None or len(points) < 5:
+        return None
+    d = np.linalg.norm(points[:, :2] - np.asarray(xy, float)[:2], axis=1)
+    sel = points[(d < radius) & (np.abs(points[:, 2] - top_height) < layer), :2]
+    if len(sel) < 5:
+        return None
+    c = sel - sel.mean(axis=0)
+    w, v = np.linalg.eigh(c.T @ c)
+    if w[1] < 2.0 * max(w[0], 1e-12):  # no dominant direction (blob or crossing center)
+        return None
+    return float(np.arctan2(v[1, 1], v[0, 1]))
+
+
+def grasp_pose(view: "ClumpView", xy: np.ndarray, top_height: Optional[float] = None) -> tuple:
+    """(jaw yaw or None, rope-centerline height) for a grasp at `xy`.
+
+    The jaws close across the rope, i.e. perpendicular to its local direction.
+    The centerline height is the measured rope-top height minus one radius,
+    never below the radius (rope lying on the table).
+    """
+    r = view.rope_radius
+    if top_height is None:
+        d = np.linalg.norm(view.points[:, :2] - np.asarray(xy, float)[:2], axis=1)
+        near = view.points[d < 0.004]
+        top_height = float(near[:, 2].max()) if len(near) else 2 * r
+    axis = rope_axis(view.points, xy, top_height)
+    yaw = None if axis is None else float((axis + np.pi / 2 + np.pi) % (2 * np.pi) - np.pi)
+    return yaw, max(r, float(top_height) - r)
 
 
 def _endpoints(skel: np.ndarray) -> np.ndarray:
@@ -49,7 +91,7 @@ def clump_view(perception: CameraPerception, frame: SensorFrame, stack_height: f
     cam = frame.camera
     sel = mask & ok & np.isfinite(height)
     if sel.sum() < 20:
-        return ClumpView(points=np.zeros((0, 3)), valid=False, notes="no rope in view")
+        return ClumpView(points=np.zeros((0, 3)), valid=False, notes="no rope in view", rope_radius=D / 2)
 
     depth_table = float(np.nanmedian(np.where(ok & ~mask, frame.depth, np.nan)))
     m_per_px = depth_table / cam.fx  # size of one pixel on the table (m)
@@ -82,4 +124,6 @@ def clump_view(perception: CameraPerception, frame: SensorFrame, stack_height: f
         d = frame.depth[ep[:, 0], ep[:, 1]].astype(float)
         d = np.where(np.isfinite(d) & (d > 0), d, depth_table)
         ends = cam.unproject(ep[:, ::-1].astype(float), d)[:, :2]
-    return ClumpView(points=points, crossing_spots=spots, ends=ends)
+    view = ClumpView(points=points, crossing_spots=spots, ends=ends, rope_radius=D / 2)
+    view.end_yaws = [grasp_pose(view, e)[0] for e in ends]
+    return view

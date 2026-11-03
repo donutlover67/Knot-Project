@@ -34,6 +34,10 @@ class MockArm(ArmDriver):
         self.commands: list[np.ndarray] = []
         self.stopped = 0
         self.fault = fault
+        self.jaw_angles: list[float] = []
+        self.deadband = 0.0  # m, commands closer than this to the current position are ignored
+        self.blocked_below_z: float | None = None  # simulate an obstacle: cannot go lower than this
+        self.fail_after: int | None = None  # raise OSError after this many commands
 
     def position(self) -> np.ndarray:
         return self.pos.copy()
@@ -41,7 +45,17 @@ class MockArm(ArmDriver):
     def command_position(self, xyz) -> None:
         xyz = np.asarray(xyz, float)
         self.commands.append(xyz.copy())
-        self.pos = self.pos + (1.0 - self.lag) * (xyz - self.pos)
+        if self.fail_after is not None and len(self.commands) > self.fail_after:
+            raise OSError("mock arm: lost communication")
+        if np.linalg.norm(xyz - self.pos) <= self.deadband:
+            return
+        nxt = self.pos + (1.0 - self.lag) * (xyz - self.pos)
+        if self.blocked_below_z is not None:
+            nxt[2] = max(nxt[2], self.blocked_below_z)
+        self.pos = nxt
+
+    def set_jaw_angle(self, angle: float) -> None:
+        self.jaw_angles.append(float(angle))
 
     def stop(self) -> None:
         self.stopped += 1
@@ -101,9 +115,12 @@ def mock_rig(config=None, calibration=None, camera=None, load_force=None, catche
     if calibration is None:
         c = cfg.camera
         cam = CameraCalibration.from_model(CameraModel.overhead(c.height, c.width_px, c.height_px, c.fovy_deg))
-        calibration = RigCalibration(camera=cam, arms=[Pose(), Pose()],
-                                     load_cells=[LoadCellCalibration(), LoadCellCalibration()])
-    arms = [MockArm(start=(-0.40, -0.28, 0.12)), MockArm(start=(0.40, -0.28, 0.12))]
+        # Arm base frames at the nominal bases, axes aligned with the table.
+        calibration = RigCalibration(
+            camera=cam, arms=[Pose(t=[*cfg.workspace.arm_bases[k], 0.0]) for k in (0, 1)],
+            load_cells=[LoadCellCalibration(), LoadCellCalibration()])
+    park = ((-0.40, -0.28, 0.12), (0.40, -0.28, 0.12))
+    arms = [MockArm(start=calibration.arms[k].from_table(np.asarray(park[k], float))) for k in (0, 1)]
     grippers = [MockGripper(catches), MockGripper(catches)]
     forces = load_force or [None, None]
     cells = [MockLoadCell(forces[0]), MockLoadCell(forces[1])]

@@ -1,26 +1,37 @@
 """Clump-pulling untying method: pull strands on the knot, let force decide.
 
 The camera only finds the clump (where rope lies on rope), graspable points on
-it, and the two rope ends. It never traces the rope or builds a knot diagram.
+it, and the two rope ends (`perception.clump_view`). It never traces the rope
+or builds a knot diagram.
 
-Loop
-----
-1. Look (`perception.clump_view.clump_view`).
-2. If the camera sees at most 2 crossing spots and both rope ends, the rope may
-   be untied: a knot cannot be drawn with fewer than 3 crossings. Confirm
-   physically with the end-pull test (`control.end_pull`): grab both ends and
-   pull them apart. If the ends separate to nearly the rope length without the
-   force limit tripping, the rope is untied and the episode ends.
+Loop (`run_clump_episode`)
+--------------------------
+1. Look.
+2. If the camera sees at most `max_spots_for_test` crossing spots, each no
+   bigger than one simple crossing, and both rope ends, the rope may be
+   untied (a knot needs at least 3 crossings, and crossings that merged into
+   one spot make that spot big). Confirm physically with the end-pull test
+   (`control.end_pull`): grab both ends and pull them apart under
+   `end_test_force_limit`. If the ends come apart AND the camera then sees no
+   crossing spot at all, the rope is untied and the episode ends.
 3. Otherwise pull one strand on the clump: grasp a point near the clump center
-   (strands lying on top first), lift it, and pull it outward from the clump
-   center under the force limit (`control.pull_controller.execute_move`).
-4. If a pull stops at the force limit before the rope moved `stuck_distance`,
-   that strand "doesn't budge": block that spot and direction and pick a
-   different strand or direction next time.
+   (strands lying on top first), with the jaws across the rope, lift it, and
+   pull it outward from the clump center under the force limit
+   (`control.pull_controller.execute_move`).
+4. "Doesn't budge": if a pull stops at the force limit before the rope moved
+   `stuck_distance`, that strand is blocked (every direction) and the next
+   pull uses a different strand. A slip blocks only that strand + direction.
+
+After a failed end-pull test (which may have tightened the knot a little), at
+least `pulls_between_tests` strand pulls happen before the next test, and at
+most `max_failed_end_tests` failed tests are allowed per episode.
 
 Without force feedback the same loop runs, but pulls are open loop to their
 full distance and the end-pull test has no tension limit (a knot then shows up
-as the rope slipping out of a gripper).
+as the rope slipping or the arms stalling, and the camera check still applies).
+
+A `SafetyStop` from the hardware is never caught here: it ends the episode
+and reaches the caller.
 """
 
 from __future__ import annotations
@@ -41,23 +52,31 @@ class ClumpParams:
     pull_distance: float = 0.08  # m
     lift: float = 0.03  # m
     stuck_distance: float = 0.02  # m, force stop before moving this far means "doesn't budge"
-    block_radius: float = 0.015  # m, a blocked spot covers grasps this close ...
-    block_angle_deg: float = 40.0  # ... pulled within this angle of the blocked direction
+    block_radius: float = 0.015  # m, a blocked spot covers grasps this close
+    block_angle_deg: float = 40.0  # a slip blocks directions within this angle
     turn_angles_deg: tuple = (0.0, 60.0, -60.0, 120.0, -120.0)  # tried in order per spot
-    max_crossings_for_test: int = 2  # at most this many crossing spots -> try the end-pull test
+    max_spots_for_test: int = 2  # try the end-pull test only with at most this many crossing spots ...
+    single_crossing_max_area: float = 6.0e-4  # m^2, ... each no bigger than one simple crossing
+    # (measured in sim on dev ropes: one crossing 3.4-5.2 cm^2; two merged crossings 6.7-16 cm^2)
     end_test_fraction: float = 0.93  # ends must separate this far (fraction of rope length); a tight
     # overhand uses ~0.10-0.13 m of a 0.8 m rope, so a knotted rope cannot reach 0.93 L
-    max_failed_end_tests: int = 2  # consecutive failed end-pull tests before pulling strands again
+    end_test_force_limit: float = 3.0  # N, lower than strand pulls: a failed test must not cinch hard
+    pulls_between_tests: int = 2  # strand pulls required after a failed end-pull test
+    max_failed_end_tests: int = 3  # per episode
+    max_consecutive_errors: int = 3  # ERROR results in a row end the episode
+    recenter_distance: float = 0.20  # m, longest drag toward the workspace middle in one move
+    recenter_margin: float = 0.05  # m, drag an out-of-reach end this far past the reach limit
+    expose_distance: float = 0.10  # m, drag of the only visible end, away from the clump
 
 
 @dataclass
 class Block:
     xy: np.ndarray
-    direction: np.ndarray
+    direction: Optional[np.ndarray]  # None: every direction at this spot
 
 
 class ClumpPlanner:
-    """Chooses which strand to pull. Holds the memory of strands that didn't budge."""
+    """Chooses which strand to pull. Remembers strands that didn't budge."""
 
     def __init__(self, config: Config, params: Optional[ClumpParams] = None):
         self.cfg = config
@@ -76,24 +95,99 @@ class ClumpPlanner:
             return (xy * w[:, None]).sum(axis=0) / w.sum()
         return view.points[:, :2].mean(axis=0)
 
+    def _drag(self, view, xy: np.ndarray, direction: np.ndarray, distance: float, label: str,
+              arm: Optional[int] = None) -> Optional[Move]:
+        from knotbot.perception.clump_view import grasp_pose
+
+        ws = self.cfg.workspace
+        (x0, x1), (y0, y1) = ws.table_bounds
+        direction = direction / np.linalg.norm(direction)
+        end = xy + direction * distance
+        if not (x0 <= end[0] <= x1 and y0 <= end[1] <= y1):
+            return None
+        arms_ok = [a for a in ((arm,) if arm is not None else (0, 1))
+                   if arm_can_reach(ws, a, xy) and arm_can_reach(ws, a, end)]
+        if not arms_ok:
+            return None
+        a = min(arms_ok, key=lambda k: np.linalg.norm(xy - np.asarray(ws.arm_bases[k])))
+        yaw, z = grasp_pose(view, xy)
+        return Move(pull=GraspSpec(xy=np.asarray(xy, float).copy(), s=0.0, arm=a, yaw=yaw, z=z), direction=direction,
+                    distance=float(distance), lift=min(self.p.lift, ws.max_lift), anchor=None,
+                    speed=self.cfg.control.pull_speed, label=label)
+
+    def recenter_move(self, view) -> Optional[Move]:
+        """Bring the rope ends within reach of both arms (used when the end-pull test can't reach).
+
+        If an end is out of reach of the arm on the far side, the near arm drags
+        that end toward the far side just far enough (plus a margin). Otherwise
+        the rope's middle is dragged toward the middle of the workspace.
+        """
+        if not view.valid or len(view.points) < 10:
+            return None
+        ws = self.cfg.workspace
+        bases = [np.asarray(b, float) for b in ws.arm_bases]
+        options = []
+        for e in view.ends:
+            far = int(np.argmax([np.linalg.norm(e - b) for b in bases]))
+            gap = float(np.linalg.norm(e - bases[far])) - ws.reach
+            if gap > 0:
+                d = min(gap + self.p.recenter_margin, self.p.recenter_distance)
+                m = self._drag(view, e, bases[far] - e, d, "recenter:end", arm=1 - far)
+                if m is not None:
+                    options.append(m)
+        if options:
+            return min(options, key=lambda m: m.distance)
+        mid = 0.5 * (bases[0] + bases[1])
+        centroid = view.points[:, :2].mean(axis=0)
+        dist = float(np.linalg.norm(mid - centroid))
+        if dist < 0.03:
+            return None
+        k = int(np.argmin(np.linalg.norm(view.points[:, :2] - centroid, axis=1)))
+        return self._drag(view, view.points[k, :2], mid - centroid, min(dist, self.p.recenter_distance),
+                          "recenter:middle")
+
+    def expose_end_move(self, view) -> Optional[Move]:
+        """Only one end visible: drag it away from the clump so the rope straightens and the
+        hidden end comes out."""
+        if not view.valid or len(view.ends) != 1:
+            return None
+        e = np.asarray(view.ends[0], float)
+        away = e - self.clump_center(view)
+        if np.linalg.norm(away) < 1e-3:
+            return None
+        return self._drag(view, e, away, self.p.expose_distance, "expose_end")
+
+    def wants_end_test(self, view) -> bool:
+        """Geometry part of the end-test trigger (episode bookkeeping is in the loop)."""
+        return (view.valid and len(view.ends) == 2 and view.n_crossings <= self.p.max_spots_for_test
+                and all(area <= self.p.single_crossing_max_area for _xy, area in view.crossing_spots))
+
     def ingest(self, history: list[MoveResult]) -> None:
         """Block strands that didn't budge (or could not be held)."""
         for r in history[self._seen:]:
-            stuck = r.status == MoveStatus.FORCE_LIMIT and r.distance_pulled < self.p.stuck_distance
-            failed = r.status in (MoveStatus.SLIP, MoveStatus.GRASP_FAILED, MoveStatus.ERROR)
-            if stuck or failed:
-                self.blocks.append(Block(np.asarray(r.move.pull.xy, float), np.asarray(r.move.direction, float)))
+            xy = np.asarray(r.move.pull.xy, float)
+            if r.status == MoveStatus.FORCE_LIMIT and r.distance_pulled < self.p.stuck_distance:
+                self.blocks.append(Block(xy, None))  # doesn't budge: switch strand
+            elif r.status in (MoveStatus.GRASP_FAILED, MoveStatus.ERROR):
+                self.blocks.append(Block(xy, None))
+            elif r.status == MoveStatus.SLIP:
+                self.blocks.append(Block(xy, np.asarray(r.move.direction, float)))
         self._seen = len(history)
 
     def is_blocked(self, xy: np.ndarray, direction: np.ndarray) -> bool:
         cos_lim = np.cos(np.deg2rad(self.p.block_angle_deg))
-        return any(np.linalg.norm(xy - b.xy) < self.p.block_radius and float(direction @ b.direction) > cos_lim
-                   for b in self.blocks)
+        for b in self.blocks:
+            if np.linalg.norm(xy - b.xy) < self.p.block_radius and (
+                    b.direction is None or float(direction @ b.direction) > cos_lim):
+                return True
+        return False
 
     def propose(self, view, history: list[MoveResult]) -> list[Move]:
-        """Ranked strand pulls on the clump (best first)."""
+        """Ranked strand pulls on the clump (best first), at most one per spot."""
+        from knotbot.perception.clump_view import grasp_pose
+
         self.ingest(history)
-        if view.points is None or len(view.points) < 10:
+        if not view.valid or view.points is None or len(view.points) < 10:
             return []
         p, ws = self.p, self.cfg.workspace
         center = self.clump_center(view)
@@ -109,7 +203,7 @@ class ClumpPlanner:
         for q in sorted(cells.values(), key=lambda q: -q[2]):  # top strands first
             xy = q[:2].copy()
             out = xy - center
-            n = np.linalg.norm(out)
+            n = float(np.linalg.norm(out))
             out = out / n if n > 0.005 else np.array([1.0, 0.0])
             for a in np.deg2rad(p.turn_angles_deg):
                 c, s = np.cos(a), np.sin(a)
@@ -119,11 +213,14 @@ class ClumpPlanner:
                 end = xy + d * p.pull_distance
                 if not (x0 <= end[0] <= x1 and y0 <= end[1] <= y1):
                     continue
-                arm = next((k for k in (0, 1) if arm_can_reach(ws, k, xy) and arm_can_reach(ws, k, end)), None)
-                if arm is None:
+                arms_ok = [k for k in (0, 1) if arm_can_reach(ws, k, xy) and arm_can_reach(ws, k, end)]
+                if not arms_ok:
                     continue
-                moves.append(Move(pull=GraspSpec(xy=xy, s=0.0, arm=arm), direction=d, distance=p.pull_distance,
-                                  lift=min(p.lift, ws.max_lift), anchor=None, speed=self.cfg.control.pull_speed,
+                arm = min(arms_ok, key=lambda k: np.linalg.norm(xy - np.asarray(ws.arm_bases[k])))
+                yaw, z = grasp_pose(view, xy, float(q[2]))
+                moves.append(Move(pull=GraspSpec(xy=xy, s=0.0, arm=arm, yaw=yaw, z=z), direction=d,
+                                  distance=p.pull_distance, lift=min(p.lift, ws.max_lift), anchor=None,
+                                  speed=self.cfg.control.pull_speed,
                                   label=f"clump:h={1000 * q[2]:.0f}mm:turn={np.rad2deg(a):+.0f}"))
                 break  # best untried direction for this spot
         if not moves and self.blocks:
@@ -134,7 +231,7 @@ class ClumpPlanner:
 
 @dataclass
 class ClumpEpisodeResult:
-    success: bool  # the robot's own judgement: an end-pull test passed
+    success: bool  # the robot's own judgement: end-pull test passed and the camera saw no crossing
     n_moves: int  # strand pulls + end-pull tests that touched the rope
     results: list = field(default_factory=list)  # MoveResult per strand pull
     end_tests: list = field(default_factory=list)  # EndPullResult per end-pull test
@@ -145,19 +242,25 @@ class ClumpEpisodeResult:
 def run_clump_episode(arms, perception, planner: ClumpPlanner, config: Config,
                       on_move: Optional[Callable] = None, on_end_test: Optional[Callable] = None,
                       step_callback=None, max_moves: Optional[int] = None) -> ClumpEpisodeResult:
-    """Look -> (end-pull test | strand pull) -> repeat, until an end-pull test passes."""
+    """Look -> (end-pull test | strand pull) -> repeat, until the rope is confirmed untied."""
     from knotbot.control.end_pull import end_pull_test
     from knotbot.control.pull_controller import execute_move
     from knotbot.perception.clump_view import clump_view
 
+    p = planner.p
     max_moves = config.control.max_moves if max_moves is None else int(max_moves)
     out = ClumpEpisodeResult(False, 0)
     idle = 0  # consecutive looks without touching the rope
+    errors = 0  # consecutive ERROR outcomes
     failed_tests = 0
+    pulls_since_test = p.pulls_between_tests  # allow a test right away
     move_index = 0
     while True:
         if out.n_moves >= max_moves:
             out.termination = "max_moves"
+            return out
+        if errors >= p.max_consecutive_errors:
+            out.termination, out.notes = "error", f"{errors} errors in a row"
             return out
         view = clump_view(perception, arms.capture())
         if not view.valid:
@@ -167,25 +270,50 @@ def run_clump_episode(arms, perception, planner: ClumpPlanner, config: Config,
                 return out
             continue
 
-        if (view.n_crossings <= planner.p.max_crossings_for_test and len(view.ends) == 2
-                and failed_tests < planner.p.max_failed_end_tests):
+        if (planner.wants_end_test(view) and failed_tests < p.max_failed_end_tests
+                and pulls_since_test >= p.pulls_between_tests):
             test = end_pull_test(arms, view.ends, config.control, config.rope.length, config.rope.radius,
-                                 target_fraction=planner.p.end_test_fraction, step_callback=step_callback)
+                                 target_fraction=p.end_test_fraction, force_limit=p.end_test_force_limit,
+                                 end_yaws=view.end_yaws, step_callback=step_callback)
+            touched = test.status not in ("unreachable", "unsafe")
+            if test.untied:
+                after = clump_view(perception, arms.capture())
+                if not (after.valid and after.n_crossings == 0):
+                    test.untied = False
+                    test.status = "camera_disagrees"
+                    test.notes = f"ends came apart but the camera still sees {after.n_crossings} crossing spot(s)"
             out.end_tests.append(test)
             if on_end_test is not None:
                 on_end_test(len(out.end_tests) - 1, test, arms)
-            if test.status not in ("unreachable",):
+            if touched:
                 out.n_moves += 1
             if test.untied:
                 out.success, out.termination = True, "done"
                 return out
             failed_tests += 1
-            if not arms.healthy():
-                out.termination, out.notes = "error", "unhealthy after end-pull test"
-                return out
+            pulls_since_test = 0
+            errors = errors + 1 if test.status == "error" else 0
+            if not touched:
+                # Ends out of reach (or unsafe to grab): drag the rope toward the middle, then retry.
+                pulls_since_test = p.pulls_between_tests - 1
+                move = planner.recenter_move(view) if test.status == "unreachable" else None
+                if move is not None:
+                    result = execute_move(arms, move, config.control, step_callback)
+                    out.results.append(result)
+                    if on_move is not None:
+                        on_move(move_index, None, result, arms)
+                    move_index += 1
+                    if result.status != MoveStatus.UNREACHABLE:
+                        out.n_moves += 1
+                        pulls_since_test = p.pulls_between_tests
+                        errors = errors + 1 if result.status == MoveStatus.ERROR else 0
             continue
 
         moves = planner.propose(view, out.results)
+        if view.n_crossings <= p.max_spots_for_test and len(view.ends) == 1:
+            expose = planner.expose_end_move(view)
+            if expose is not None:
+                moves = [expose] + moves
         touched = False
         for move in moves:
             result = execute_move(arms, move, config.control, step_callback)
@@ -196,12 +324,10 @@ def run_clump_episode(arms, perception, planner: ClumpPlanner, config: Config,
             if result.status != MoveStatus.UNREACHABLE:
                 touched = True
                 out.n_moves += 1
-                failed_tests = 0  # the rope changed: allow end-pull tests again
+                pulls_since_test += 1
+                errors = errors + 1 if result.status == MoveStatus.ERROR else 0
                 break
         idle = 0 if touched else idle + 1
         if idle > 2:
             out.termination, out.notes = "no_candidates", "no reachable, unblocked strand to pull"
-            return out
-        if not arms.healthy():
-            out.termination, out.notes = "error", "simulation/hardware unhealthy"
             return out

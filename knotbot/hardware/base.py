@@ -9,11 +9,20 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from typing import Optional
 
 import numpy as np
 
 from knotbot.config import WorkspaceConfig
 from knotbot.core.types import ForceSample, SensorFrame
+
+
+class SafetyStop(RuntimeError):
+    """A hard safety limit tripped. The hardware has stopped and opened its grippers.
+
+    Code above the hardware layer must never swallow this: clean up what can be
+    cleaned up, then re-raise so the operator sees it.
+    """
 
 
 @dataclass
@@ -27,16 +36,20 @@ class ArmPair(ABC):
 
     workspace: WorkspaceConfig
     control_period: float  # seconds per `step_toward` call
+    position_tolerance: float = 0.001  # m, how close a gripper reliably gets to a commanded point
 
     @abstractmethod
     def capture(self) -> SensorFrame:
         """Take an RGB-D picture from the overhead camera."""
 
     @abstractmethod
-    def grasp(self, arm: int, xy: np.ndarray) -> GraspOutcome:
-        """Move the open gripper above `xy`, descend to the table, close.
+    def grasp(self, arm: int, xy: np.ndarray, yaw: Optional[float] = None,
+              z: Optional[float] = None) -> GraspOutcome:
+        """Move the open gripper above `xy`, descend, close on the rope.
 
-        On success the gripper holds the rope at table height and stays there.
+        `yaw`: jaw closing direction in the table plane (rad); None = default.
+        `z`: height of the rope centerline to close at; None = rope on the table.
+        On success the gripper holds the rope and stays where it closed.
         Fails (without holding anything) if `xy` is out of reach or no rope is
         within the gripper's capture radius.
         """
@@ -62,7 +75,12 @@ class ArmPair(ABC):
 
     @abstractmethod
     def release(self, arm: int) -> None:
-        """Open the gripper and move it up out of the way."""
+        """Put the held rope down and let go, then move the gripper up out of the way.
+
+        The caller has already lowered the rope as far as it safely can. An
+        implementation may lower it further only onto whatever supports it
+        (table or another strand) without pressing, and must then open.
+        """
 
     @abstractmethod
     def gripper_position(self, arm: int) -> np.ndarray:

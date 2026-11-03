@@ -70,7 +70,7 @@ class FakeArms(ArmPair):
         cam = CameraModel.overhead(0.9, 64, 48, 45.0)
         return SensorFrame(rgb=np.zeros((48, 64, 3), np.uint8), depth=np.zeros((48, 64), np.float32), camera=cam)
 
-    def grasp(self, arm, xy):
+    def grasp(self, arm, xy, yaw=None, z=None):
         self.calls.append(("grasp", arm))
         xy = np.asarray(xy, float)[:2]
         if not self.can_reach(arm, xy):

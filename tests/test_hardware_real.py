@@ -160,11 +160,10 @@ def test_hard_force_limit_trips_and_latches():
     assert all(g.events and g.events[-1] == "open" for g in rig.grippers)
     with pytest.raises(SafetyStop):
         rig.hold()
-    level["f"] = 0.0
-    rig._force[0].initialized = False  # sensor re-zeroed by the operator
-    rig.reset_safety()
+    level["f"] = 0.0  # operator cleared the jam
+    rig.reset_safety()  # must not re-trip on the stale filtered force
     rig.hold()
-    assert rig.healthy()
+    assert rig.healthy() and np.linalg.norm(rig.read_force(0).vector) < 1e-9
 
 
 def test_arm_fault_stops_rig():
@@ -224,7 +223,8 @@ def test_rig_json_and_overrides(tmp_path):
     from knotbot.run_robot import apply_overrides, build_rig
 
     cam = CameraCalibration.from_model(CameraModel.overhead(0.9, 640, 480, 45.0))
-    RigCalibration(cam, [Pose(), Pose()], [LoadCellCalibration(), LoadCellCalibration()]).save(tmp_path / "cal.json")
+    bases = [Pose(t=[-0.45, 0.0, 0.0]), Pose(t=[0.45, 0.0, 0.0])]
+    RigCalibration(cam, bases, [LoadCellCalibration(), LoadCellCalibration()]).save(tmp_path / "cal.json")
     (tmp_path / "rig.json").write_text(json.dumps({
         "calibration": "cal.json", "config": {"rope": {"length": 0.6}, "control": {"force_limit": 8.0}},
         "safety": {"hard_force_limit": 20.0}}))

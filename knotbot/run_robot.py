@@ -76,7 +76,26 @@ def build_rig(rig_path: str | Path, drivers: dict, clock=None):
     grasp = apply_overrides(GraspConfig(), spec.get("grasp", {}), "grasp")
     rig = RealArmPair(cfg, RigCalibration.load(calib_path), drivers["arms"], drivers["grippers"],
                       drivers["load_cells"], drivers["camera"], safety=safety, grasp=grasp, clock=clock)
+    cfg.workspace.arm_bases = rig.workspace.arm_bases  # the planner must use the calibrated bases too
+    check_settings(rig, cfg)
     return rig, cfg
+
+
+def check_settings(rig, cfg: Config) -> None:
+    """Refuse settings the rig cannot run safely or meaningfully."""
+    from knotbot.control.end_pull import _goals
+    from knotbot.planner.clump import ClumpParams
+
+    p = ClumpParams()
+    hard = rig.safety.hard_force_limit
+    for name, value in (("control.force_limit", cfg.control.force_limit), ("end-test force limit", p.end_test_force_limit)):
+        if not 0 < value < hard:
+            raise ValueError(f"{name} = {value} N must be > 0 and below the hard limit {hard} N")
+    z = cfg.rope.radius + min(0.03, cfg.workspace.max_lift)
+    g0, g1 = _goals(rig, 0.5 * p.end_test_fraction * cfg.rope.length, z)
+    if not (rig.can_reach(0, g0) and rig.can_reach(1, g1)):
+        raise ValueError(f"rope length {cfg.rope.length} m is too long for the end-pull test in this workspace "
+                         "(its goals are outside the arms' reach or the safety box)")
 
 
 def _move_record(i: int, result) -> dict:
@@ -135,6 +154,10 @@ def run_one_episode(rig, cfg: Config, log_dir: Path, max_moves: Optional[int] = 
                       notes=ep.notes)
     except SafetyStop as exc:
         record.update(robot_says_untied=False, termination="safety_stop", notes=str(exc))
+    except BaseException as exc:  # Ctrl-C, driver bug, ...: make the rig safe, keep the log, re-raise
+        rig.emergency_stop(f"episode aborted: {type(exc).__name__}: {exc}")
+        record.update(robot_says_untied=False, termination="aborted", notes=f"{type(exc).__name__}: {exc}")
+        raise
     finally:
         rig.capture = orig_capture
         record["events"] = events
@@ -159,7 +182,7 @@ def plan_only(rig, cfg: Config, out_png: Path) -> dict:
     view = clump_view(CameraPerception(cfg), frame)
     planner = ClumpPlanner(cfg)
     moves = planner.propose(view, []) if view.valid else []
-    would_test = view.n_crossings <= planner.p.max_crossings_for_test and len(view.ends) == 2
+    would_test = planner.wants_end_test(view)
     cam = frame.camera
     fig, ax = plt.subplots(figsize=(9, 7))
     ax.imshow(frame.rgb)
@@ -221,22 +244,32 @@ def main(argv=None) -> None:
     ap.add_argument("--log-dir", default="robot_logs")
     ap.add_argument("--plan-only", action="store_true")
     ap.add_argument("--trials", type=int, default=1)
-    ap.add_argument("--no-force-feedback", action="store_true")
+    ap.add_argument("--no-force-feedback", action="store_true",
+                    help="open-loop pulls (comparison only); needs --allow-no-force-feedback")
+    ap.add_argument("--allow-no-force-feedback", action="store_true",
+                    help="confirm that only the hard safety limit will protect the rig")
     ap.add_argument("--force-limit", type=float, default=None)
     ap.add_argument("--max-moves", type=int, default=20)
     args = ap.parse_args(argv)
 
+    if args.no_force_feedback and not args.allow_no_force_feedback:
+        ap.error("--no-force-feedback removes the soft force limit; add --allow-no-force-feedback to confirm")
     rig, cfg = build_rig(args.rig, load_drivers(args.drivers))
     if args.no_force_feedback:
         cfg.control.use_force_feedback = False
     if args.force_limit is not None:
         cfg.control.force_limit = args.force_limit
+    check_settings(rig, cfg)
     log_dir = Path(args.log_dir)
     log_dir.mkdir(parents=True, exist_ok=True)
-    if args.plan_only:
-        print(json.dumps(plan_only(rig, cfg, log_dir / "plan.png"), indent=1))
-        return
-    run_trials(rig, cfg, log_dir, args.trials, args.max_moves)
+    try:
+        if args.plan_only:
+            print(json.dumps(plan_only(rig, cfg, log_dir / "plan.png"), indent=1))
+            return
+        run_trials(rig, cfg, log_dir, args.trials, args.max_moves)
+    except BaseException as exc:
+        rig.emergency_stop(f"run aborted: {type(exc).__name__}")
+        raise
 
 
 if __name__ == "__main__":

@@ -188,6 +188,9 @@ def run_trial(spec: TrialSpec) -> dict:
         if spec.planner == "clump":
             from knotbot.planner.clump import ClumpPlanner, run_clump_episode
 
+            if spec.perception != "camera":
+                raise ValueError("the clump planner works from the camera only (perception='camera')")
+
             end_tests: list[dict] = []
 
             def on_end_test(i: int, test, a) -> None:

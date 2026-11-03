@@ -165,11 +165,20 @@ class Observation:
 # ---------------------------------------------------------------- moves ----
 @dataclass
 class GraspSpec:
-    """Where a gripper should grasp: table xy plus the planner's arc-length estimate."""
+    """Where and how a gripper should grasp.
+
+    `yaw` is the direction the jaws close along, as an angle in the table plane
+    (radians from +x). It should be perpendicular to the rope at the grasp
+    point; None lets the hardware use its default. `z` is the height of the
+    rope's centerline at the grasp point (a strand lying on another strand is
+    higher than one on the table); None means the rope lies on the table.
+    """
 
     xy: np.ndarray  # (2,)
     s: float  # arc length along the observed centerline (planner bookkeeping)
     arm: int  # which arm (0 or 1)
+    yaw: Optional[float] = None
+    z: Optional[float] = None
 
 
 @dataclass

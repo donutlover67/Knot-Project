@@ -6,7 +6,7 @@ A rig calibration is stored as one JSON file (see `RigCalibration.save/load`):
 * arms[i]:    pose of arm i's base frame in the table frame
 * load_cells: per arm, raw-to-newton scale, zero offset, and sensor-to-table rotation
 
-Procedures (all least-squares, all tested in tests/test_calibration.py):
+Procedures (all least-squares, tested in tests/test_hardware_real.py):
 
 * `fit_rigid_transform(src, dst)`: Kabsch fit dst ~ R @ src + t. Used for
   - the camera: table markers seen in the depth image (camera frame) vs their
@@ -15,6 +15,12 @@ Procedures (all least-squares, all tested in tests/test_calibration.py):
     their known table positions.
 * `fit_load_cell(...)`: zero offset from readings with nothing attached, scale
   from readings with a known hanging mass.
+* `fit_rotation(sensor_dirs, table_dirs)`: sensor-to-table rotation of a load
+  cell, from forces applied along known table directions (e.g. hang a mass
+  over a pulley along +x, +y, and straight down).
+
+Images must be rectified before calibration and use (pinhole model, no lens
+distortion term).
 """
 
 from __future__ import annotations
@@ -41,15 +47,44 @@ def fit_rigid_transform(src: np.ndarray, dst: np.ndarray) -> tuple[np.ndarray, n
     if src.shape != dst.shape or src.ndim != 2 or src.shape[1] != 3 or len(src) < 3:
         raise ValueError("need two (N, 3) arrays with N >= 3")
     cs, cd = src.mean(axis=0), dst.mean(axis=0)
+    _check_spread(src - cs)
     H = (src - cs).T @ (dst - cd)
-    if np.linalg.matrix_rank(H, tol=1e-9) < 2:
-        raise ValueError("points are degenerate (collinear or coincident)")
     U, _S, Vt = np.linalg.svd(H)
     d = np.sign(np.linalg.det(Vt.T @ U.T))
     R = Vt.T @ np.diag([1.0, 1.0, d]) @ U.T
     t = cd - R @ cs
     rms = float(np.sqrt(np.mean(np.sum((src @ R.T + t - dst) ** 2, axis=1))))
     return R, t, rms
+
+
+def _check_spread(centered: np.ndarray, min_ratio: float = 0.05) -> None:
+    """Reject point sets that are (nearly) collinear: the rotation about that line is
+    then poorly determined, and small errors become large far from the points."""
+    sv = np.linalg.svd(centered, compute_uv=False)
+    if sv[0] < 1e-9 or sv[1] / sv[0] < min_ratio:
+        raise ValueError(f"points are (nearly) collinear or coincident (spread ratio "
+                         f"{0.0 if sv[0] < 1e-9 else sv[1] / sv[0]:.3f} < {min_ratio}); spread the markers out")
+
+
+def fit_rotation(src_dirs: np.ndarray, dst_dirs: np.ndarray) -> tuple[np.ndarray, float]:
+    """Least-squares rotation with dst_i ~ R @ src_i (directions, no translation).
+
+    Vectors are normalized first. Returns (R, rms angle error in radians).
+    Needs >= 2 non-parallel directions.
+    """
+    a = np.asarray(src_dirs, float)
+    b = np.asarray(dst_dirs, float)
+    if a.shape != b.shape or a.ndim != 2 or a.shape[1] != 3 or len(a) < 2:
+        raise ValueError("need two (N, 3) arrays with N >= 2")
+    a = a / np.linalg.norm(a, axis=1, keepdims=True)
+    b = b / np.linalg.norm(b, axis=1, keepdims=True)
+    if np.linalg.svd(a, compute_uv=False)[1] < 0.1:
+        raise ValueError("directions are (nearly) parallel")
+    U, _S, Vt = np.linalg.svd(a.T @ b)
+    d = np.sign(np.linalg.det(Vt.T @ U.T))
+    R = Vt.T @ np.diag([1.0, 1.0, d]) @ U.T
+    cosang = np.clip(np.sum((a @ R.T) * b, axis=1), -1.0, 1.0)
+    return R, float(np.sqrt(np.mean(np.arccos(cosang) ** 2)))
 
 
 @dataclass

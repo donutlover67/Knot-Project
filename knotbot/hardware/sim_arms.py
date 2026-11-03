@@ -8,6 +8,8 @@ to the rope at the grasped point.
 
 from __future__ import annotations
 
+from typing import Optional
+
 import numpy as np
 
 from knotbot.config import Config
@@ -104,7 +106,10 @@ class SimArmPair(ArmPair):
         return SensorFrame(rgb=rgb, depth=depth, camera=self.sim.camera_model(), time=self.sim.time,
                            ground_truth_centerline=self.sim.rope_centerline())
 
-    def grasp(self, arm: int, xy: np.ndarray) -> GraspOutcome:
+    def grasp(self, arm: int, xy: np.ndarray, yaw: Optional[float] = None,
+              z: Optional[float] = None) -> GraspOutcome:
+        """Simulated grasp. `yaw` and `z` are accepted but not modelled: the weld
+        always takes the topmost strand within the capture radius."""
         xy = np.asarray(xy, dtype=float)[:2]
         if not self.can_reach(arm, xy):
             return GraspOutcome(False, "unreachable")
