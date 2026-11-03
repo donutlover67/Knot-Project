@@ -1,0 +1,27 @@
+{
+ "argv": [
+  "/home/user/Knot-Project/knotbot/eval/run_trials.py",
+  "--set",
+  "dev",
+  "--n",
+  "12",
+  "--perception",
+  "oracle",
+  "--ff",
+  "on",
+  "off",
+  "--limits",
+  "5",
+  "--override",
+  "planner.unanchored_penalty=3",
+  "planner.anchored_penalty=0",
+  "planner.anchor_slack_factor=1.2",
+  "--workers",
+  "3",
+  "--out",
+  "runs/dev_anchored"
+ ],
+ "n_specs": 24,
+ "started": "2026-11-03 03:24:03",
+ "commit": "ceecd5ff316ffe5b72f24e1091830d6195f966fb"
+}

@@ -1,0 +1,27 @@
+{
+ "argv": [
+  "/tmp/claude-0/-home-user-Knot-Project/ab4fa6b2-18b0-59d6-b97d-2d780fcc51d0/scratchpad/heldout_a72ea61/knotbot/eval/run_trials.py",
+  "--set",
+  "test",
+  "--n",
+  "100",
+  "--perception",
+  "camera",
+  "--planner",
+  "clump",
+  "--ff",
+  "on",
+  "off",
+  "--limits",
+  "5",
+  "--max-moves",
+  "20",
+  "--workers",
+  "4",
+  "--out",
+  "/home/user/Knot-Project/runs/test_clump_main"
+ ],
+ "n_specs": 200,
+ "started": "2026-11-03 08:51:05",
+ "commit": "a72ea61c93db4beb8374384d5b69d8ea614c8f08"
+}

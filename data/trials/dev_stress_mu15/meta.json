@@ -1,0 +1,25 @@
+{
+ "argv": [
+  "/home/user/Knot-Project/knotbot/eval/run_trials.py",
+  "--set",
+  "dev",
+  "--n",
+  "16",
+  "--perception",
+  "oracle",
+  "--ff",
+  "on",
+  "off",
+  "--limits",
+  "5",
+  "--override",
+  "rope.friction_rope=1.5",
+  "--workers",
+  "2",
+  "--out",
+  "runs/dev_stress_mu15"
+ ],
+ "n_specs": 32,
+ "started": "2026-11-03 02:41:10",
+ "commit": "10db0faa71c7aeb29cce3421aa468f6a69debe94"
+}

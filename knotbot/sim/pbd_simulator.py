@@ -181,6 +181,10 @@ class PBDRopeSim:
     <geom name="table" type="plane" size="{hx} {hy} 0.01" rgba="{rm._fmt(tc.color_rgba)}"/>
     <camera name="{rm.CAMERA_NAME}" pos="0 0 {cc.height}" xyaxes="1 0 0 0 1 0" fovy="{cc.fovy_deg}"/>
     {bodies}
+    <body name="gripper0" mocap="true"><geom type="sphere" size="0.008" rgba="1 0.45 0 1" group="{rm.GRIPPER_GROUP}"
+      contype="0" conaffinity="0"/></body>
+    <body name="gripper1" mocap="true"><geom type="sphere" size="0.008" rgba="1 0.45 0 1" group="{rm.GRIPPER_GROUP}"
+      contype="0" conaffinity="0"/></body>
   </worldbody>
 </mujoco>"""
 
@@ -193,7 +197,26 @@ class PBDRopeSim:
         for k in range(self.rope.n - 1):
             d.mocap_pos[k] = 0.5 * (x[k] + x[k + 1])
             d.mocap_quat[k] = _quat_z_to(x[k + 1] - x[k])
+        for a in (0, 1):  # gripper markers (hidden from the robot's camera, shown in debug views)
+            d.mocap_pos[self.rope.n - 1 + a] = (self.held_point(a) if self.is_attached(a)
+                                                else self.gripper_mocap_position(a))
         mujoco.mj_forward(self._render_model, d)
+
+    def render_view(self, lookat, distance: float, elevation: float, azimuth: float,
+                    width: int = 480, height: int = 360, show_grippers: bool = True) -> np.ndarray:
+        """RGB image from a free camera, for visualisation (not what the robot sees)."""
+        self._update_render_scene()
+        r = mujoco.Renderer(self._render_model, height, width)
+        try:
+            cam = mujoco.MjvCamera()
+            cam.lookat[:] = lookat
+            cam.distance, cam.elevation, cam.azimuth = distance, elevation, azimuth
+            opt = mujoco.MjvOption()
+            opt.geomgroup[rm.GRIPPER_GROUP] = 1 if show_grippers else 0
+            r.update_scene(self._render_data, camera=cam, scene_option=opt)
+            return r.render().copy()
+        finally:
+            r.close()
 
     def render_rgbd(self) -> tuple[np.ndarray, np.ndarray]:
         """Noise-free (rgb uint8 HxWx3, depth float32 HxW in meters along the optical axis)."""
@@ -202,10 +225,12 @@ class PBDRopeSim:
             c = self.cfg.camera
             self._renderer = mujoco.Renderer(self._render_model, c.height_px, c.width_px)
         r = self._renderer
-        r.update_scene(self._render_data, camera=rm.CAMERA_NAME)
+        opt = mujoco.MjvOption()
+        opt.geomgroup[rm.GRIPPER_GROUP] = 0  # the robot's camera never sees the gripper markers
+        r.update_scene(self._render_data, camera=rm.CAMERA_NAME, scene_option=opt)
         rgb = r.render().copy()
         r.enable_depth_rendering()
-        r.update_scene(self._render_data, camera=rm.CAMERA_NAME)
+        r.update_scene(self._render_data, camera=rm.CAMERA_NAME, scene_option=opt)
         depth = r.render().astype(np.float32).copy()
         r.disable_depth_rendering()
         return rgb, depth
