@@ -148,3 +148,63 @@ pull loop runs in `control/`, so the stop rule is identical in simulation and on
 - **Gaps from reality.** The rope is rendered as smooth matte capsules. Depth noise is
   independent per pixel: no flying pixels, multipath or holes along edges. Arms do not block the
   view. The camera is exactly overhead.
+
+## 8. Moves, controller and baseline planner (`control/`, `planner/`)
+
+**One move** (`core.types.Move`):
+1. Optional anchor grasp.
+2. Pull grasp, then lift (up to 5 cm).
+3. Pull along a table-plane direction for a set distance.
+4. Lower and release, pull arm first.
+
+Everything is expressed in table coordinates with an arm index, so no robot model is assumed.
+
+**Force rule (controller).**
+- Both load cells are zeroed after grasping.
+- The guard uses the larger of the pull-arm and anchor-arm tension.
+- When the tension goes over `force_limit` for **2 samples in a row** (this rejects single noise
+  spikes and costs one 20 ms period), the pull stops. The gripper backs off 1 cm and releases.
+- The planner blocks that move (same kind, grasp within 2 cm, direction within 20°) and
+  proposes a different one.
+- Without force feedback, the same planner runs, but each pull goes open loop to its full
+  distance. Slip and fault detection still apply.
+- Lowering the rope is force-guarded in both modes. It stops once tension rises 2 N above its
+  minimum during the descent. Before this guard, pressing the held point onto another strand
+  caused 8–14 N spikes. It is about placing the rope, not the pull itself.
+
+**Baseline strategy ("undo the last tuck").** These choices were tuned on dev seeds only.
+- **Which end.** For each free end, find the last crossing before it. Pull the end whose tail
+  passes **under** its last crossing. In a dev experiment on 10–24 seeds, pulling that end loosened
+  the knot in 49 of 49 runs, while pulling the "over" end tightened it in nearly every run. In an
+  alternating overhand exactly one end has this property.
+- **Where to grasp.** On the knot side of that crossing, about 4 cm before it, on the free arc. A
+  grasp may sit next to other strands if the target strand is at least 0.5·D higher than they
+  are, because the gripper takes the top strand.
+- **How to pull.** Away from the crossing (reversed tangent, ±30°, ±60°), lifted 3 cm, for
+  1.3 × the tail length + 6 cm, limited by arm reach and the table area. Each pull draws the tail
+  back through the loop by about 8 cm, so most knots need 2–4 pulls.
+- **No anchor by default.** In simulation:
+  - an anchor on the loop near the crossing cinches it and hits the force limit;
+  - an anchor on the far side of the knot helped no more than no anchor, and caused contact faults.
+
+  Anchored variants stay in the candidate list at a small extra cost. **Anchoring should be
+  re-tested on hardware.** Real grippers have finite size and real friction, so they may behave
+  differently.
+- **Recenter.** Unanchored pulls drag the knot along. If the knot centroid comes within 10 cm of
+  the table-area edge, the knot is first dragged back toward the center.
+- **Never give up while crossings remain.** Blocked moves expire after 6 moves; if every candidate
+  is blocked, the least-blocked ones are proposed again. Fallbacks, in order: "loosen" (pull a loop
+  strand outward) and "spread" (pull the two ends apart). The episode ends only when:
+  - the robot's own strict knot check on the perceived rope says the knot is gone;
+  - the move budget (12) runs out; or
+  - 3 simulation faults happen in a row.
+- **Arm choice.** Each arm is limited to a reach disk around its base. The arm whose base lies in
+  the pull direction is preferred.
+
+**What may differ on hardware:**
+- load-cell drift and lag, which may need 3 confirming samples or a lower limit;
+- the gripper's size, and whether it can pinch two strands;
+- arm tracking lag;
+- arm–arm collisions, where the only safeguard is a 3.5 cm keep-out around the anchor;
+- real arm kinematics instead of reach disks;
+- how real rope slides on a real table.
