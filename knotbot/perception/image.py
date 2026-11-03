@@ -56,12 +56,15 @@ class CameraPerceptionParams:
     dir_len_px: float = 14.0  # length over which branch direction is estimated
     trim_factor: float = 0.9  # trim branches this * width px away from junction pixels
     ou_inner_factor: float = 0.65  # over/under samples: outside other strand by this * width
-    ou_outer_factor: float = 3.0  # ... and within this * width of the crossing center
+    ou_outer_factor: float = 3.0  # ... and within this * width (arc) of the crossing center
+    ou_decay_factor: float = 0.7  # weight decay (* width) away from the other strand
     under_radius: float = 0.016  # m, under pass set to z = r within this distance of center
     smooth_sigma: float = 0.003  # m, smoothing of the traced path before resampling
     spacing: float = 0.01  # m, output point spacing
     length_tolerance: float = 0.25  # relative path length error for valid
     max_bridge_factor: float = 4.0
+    ou_confident: float = 0.0025  # m; over/under height difference considered decisive
+    bigon_dip: float = 0.3  # band height dip (* diameter) that marks a twisted bigon
     valley_depth: float = 0.0025  # m, contact line between touching strands  # join broken pieces whose ends are within this * width
 
 
@@ -92,10 +95,36 @@ class _Region:
     core_top: float = float("nan")  # 90th pct rope-top height in the core (m)
     looks_crossing: bool = True
     visits: int = 0
+    # Two T junctions merged through a band where both strands overlap:
+    # (n1 pixel, n2 pixel, band pixels n1 -> n2). None for a compact junction.
+    link: Optional[tuple] = None
+    end_node: list = field(default_factory=list)  # 0 / 1: end attaches at n1 / n2
+    end_side: list = field(default_factory=list)  # +1 / -1: side of the band axis
+
+    def mode(self, pairing: Optional[dict] = None) -> str:
+        """How the strands go through this region under a branch pairing:
+        'x' one crossing, 'bigon' two crossings (strands overlap along the band and
+        come out on the side they entered), 'touch' no crossing, 'pass' (<4 ends)."""
+        pr = self.pairing if pairing is None else pairing
+        if len(self.ends) < 4:
+            return "pass"
+        if len(self.ends) > 4 or self.link is None or len(pr) < 4:
+            return "x" if self.looks_crossing else "touch"
+        a = 0
+        b = pr[0]
+        if self.end_node[a] == self.end_node[b]:
+            return "x" if self.looks_crossing else "touch"  # U-turn pairing (unlikely)
+        if self.end_side[a] == self.end_side[b]:
+            return "bigon" if self.looks_crossing else "touch"
+        return "x"
+
+    @property
+    def n_cross(self) -> int:
+        return {"x": 1, "bigon": 2}.get(self.mode(), 0)
 
     @property
     def is_crossing(self) -> bool:
-        return len(self.ends) >= 4 and (len(self.ends) != 4 or self.looks_crossing)
+        return self.n_cross > 0
 
 
 # ------------------------------------------------------------- utilities ----
@@ -337,13 +366,24 @@ class CameraPerception(Perception):
         if not edges:
             raise _TraceFailure("empty skeleton")
 
-        regions, node_region = self._regions(node_pix, edges, w)
-        self._pair_regions(regions, edges, w, height)
-        segments, problems, alt = self._search_trace(regions, node_region, edges, w)
-        self.last_debug["regions"] = regions
+        best = None
+        for links in self._t_hypotheses(node_pix, edges, w):
+            regions, node_region = self._regions(node_pix, edges, w, links)
+            self._pair_regions(regions, edges, w, height)
+            res = self._search_trace(regions, node_region, edges, w)
+            if res is not None and (best is None or res["cost"] < best["cost"]):
+                best = res
+                best["regions"] = regions
+                best["internal"] = set(self._internal)
+            if best is not None and best["cost"] < 0.5:
+                break
         self.last_debug["edges"] = edges
-        if segments is None:
-            raise _TraceFailure("; ".join(problems))
+        if best is None or best["segments"] is None:
+            raise _TraceFailure(best["problems"][0] if best else "no trace")
+        regions = best["regions"]
+        self._internal = best["internal"]
+        self.last_debug["regions"] = regions
+        segments, problems, alt = best["segments"], best["problems"], best["rank"]
 
         # Path pixels (row, col floats) with per-sample region tags.
         px = np.vstack([s["px"] for s in segments])
@@ -359,14 +399,15 @@ class CameraPerception(Perception):
         Lrope = self.config.rope.length
         if abs(L - Lrope) > p.length_tolerance * Lrope:
             problems.append(f"path length {L:.3f} m vs rope {Lrope:.3f} m")
-        n_cross_regions = sum(1 for R in regions if R.is_crossing)
+        n_expected = sum(R.n_cross for R in regions)
         diag = planar_diagram(centerline)
-        notes = ([f"non-greedy pairing (rank {alt})"] if alt else []) + [f"regions={n_cross_regions}", f"crossings={len(diag.crossings)}", f"length={L:.3f}"] + ou_notes
+        notes = ([f"non-greedy pairing (rank {alt})"] if alt else []) + [
+            f"image_crossings={n_expected}", f"crossings={len(diag.crossings)}", f"length={L:.3f}"] + ou_notes
+        if len(diag.crossings) != n_expected:
+            problems.append(f"traced path has {len(diag.crossings)} crossings, image shows {n_expected}")
         self.last_debug.update(path_px=px, tag=tag, centerline=centerline)
         if problems:
             return Observation(diagram=diag, source="camera", valid=False, notes="; ".join(problems + notes))
-        if len(diag.crossings) != n_cross_regions:
-            notes.append(f"warning: diagram has {len(diag.crossings)} crossings, image had {n_cross_regions}")
         return Observation(diagram=diag, source="camera", valid=True, notes="; ".join(notes))
 
     # ------------------------------------------------------- graph steps ----
@@ -388,7 +429,48 @@ class CameraPerception(Perception):
             tot[find(e.a)] = tot.get(find(e.a), 0.0) + e.length
         return [e for e in edges if tot[find(e.a)] >= min_len]
 
-    def _regions(self, node_pix, edges, w):
+    def _t_hypotheses(self, node_pix, edges, w, max_hyp: int = 8) -> list:
+        """Candidate sets of T-junction pairs to merge into X crossings.
+
+        After merging junctions joined by very short edges, remaining T junctions
+        (3 branches) are usually halves of a shallow X that the skeleton split, or a
+        rope end touching another strand. Each hypothesis is a set of edges joining
+        two T's; the most pairs / shortest links come first."""
+        p = self.p
+        regions, _ = self._regions(node_pix, edges, w, [])
+        reg_of = {}
+        for ri, R in enumerate(regions):
+            for nd in R.nodes:
+                reg_of[nd] = ri
+        cands = []
+        for ei, e in enumerate(edges):
+            if ei in self._internal or e.a == e.b:
+                continue
+            ra, rb = reg_of.get(e.a), reg_of.get(e.b)
+            if ra is None or rb is None or ra == rb:
+                continue
+            if len(regions[ra].ends) == 3 and len(regions[rb].ends) == 3 and e.length <= p.merge_t_factor * w:
+                cands.append((ei, ra, rb, e.length))
+        cands = sorted(cands, key=lambda c: c[3])[:12]
+        out = []
+
+        def rec(k, used, chosen, total):
+            out.append((len(chosen), total, list(chosen)))
+            for j in range(k, len(cands)):
+                ei, ra, rb, L = cands[j]
+                if ra in used or rb in used:
+                    continue
+                chosen.append(ei)
+                rec(j + 1, used | {ra, rb}, chosen, total + L)
+                chosen.pop()
+                if len(out) > 400:
+                    return
+
+        rec(0, frozenset(), [], 0.0)
+        out.sort(key=lambda o: (-o[0], o[1]))
+        return [o[2] for o in out[:max_hyp]]
+
+    def _regions(self, node_pix, edges, w, links=()):
         p = self.p
         n = len(node_pix)
         cnt = _incident_count(n, edges)
@@ -423,40 +505,12 @@ class CameraPerception(Perception):
         #    skeleton split apart (shallow crossing angle), unless they are a rope end
         #    touching another strand. The rope has 2 ends, so pair up T's joined by an
         #    edge: as many pairs as possible, then shortest total edge length.
-        n_end = sum(1 for i in range(n) if cnt[i] == 1)
-        cands = []
-        for ei, e in enumerate(edges):
-            if ei in internal or e.a == e.b:
-                continue
-            ra, rb = find(e.a), find(e.b)
-            if ra != rb and ext[ra] == 3 and ext[rb] == 3 and e.length <= p.merge_t_factor * w:
-                cands.append((ei, ra, rb, e.length))
-        best = ([], 0, 0.0)
-
-        def search(k, used, chosen, total):
-            nonlocal best
-            key = (len(chosen), -total)
-            if key > (len(best[0]), -best[2]):
-                best = (list(chosen), len(chosen), total)
-            for j in range(k, len(cands)):
-                ei, ra, rb, L = cands[j]
-                if ra in used or rb in used:
-                    continue
-                chosen.append(ei)
-                search(j + 1, used | {ra, rb}, chosen, total + L)
-                chosen.pop()
-
-        if len(cands) <= 16:
-            search(0, frozenset(), [], 0.0)
-        else:  # greedy fallback
-            used = set()
-            for ei, ra, rb, L in sorted(cands, key=lambda c: c[3]):
-                if ra not in used and rb not in used:
-                    best[0].append(ei)
-                    used |= {ra, rb}
-        _ = n_end  # (kept for future use: limit unmatched T's to 2 - n_end)
-        for ei in best[0]:
-            merge(ei)
+        applied = []
+        for ei in links:
+            e = edges[ei]
+            if find(e.a) != find(e.b):
+                merge(ei)
+                applied.append(ei)
         groups: dict = {}
         for i in range(n):
             if cnt[i] >= 2:
@@ -470,6 +524,10 @@ class CameraPerception(Perception):
                     pix.append(edges[ei].chain)
             pix = np.vstack(pix)
             R = _Region(nodes=nodes, pixels=pix, center=pix.mean(0))
+            for ei in applied:
+                if find(edges[ei].a) == g:
+                    ch = edges[ei].chain.astype(float)
+                    R.link = (ch[0], ch[-1], ch)
             for i in nodes:
                 node_region[i] = len(regions)
             regions.append(R)
@@ -533,6 +591,31 @@ class CameraPerception(Perception):
                 nrm = np.linalg.norm(d)
                 R.dirs.append(d / nrm if nrm > 0 else np.array([1.0, 0.0]))
                 R.end_pos.append(ch[0] if len(ch) else R.center)
+            R.end_node, R.end_side = [], []
+            if R.link is not None:
+                n1, n2, _ = R.link
+                u = n2 - n1
+                u = u / max(np.linalg.norm(u), 1e-9)
+                for pos in R.end_pos:
+                    R.end_node.append(0 if np.linalg.norm(pos - n1) <= np.linalg.norm(pos - n2) else 1)
+                # Side of each branch: at each band end, order its two branches by the
+                # angle measured from the band direction (cyclic order around the node).
+                # At n1 the branch met first counter-clockwise from the band is side +1;
+                # at n2 it is the one met last (mirror image), so that a strand that
+                # stays on one side of the band has the same label at both ends.
+                R.end_side = [0] * len(R.end_pos)
+                for node, b_in in ((0, u), (1, -u)):
+                    ks = [k for k in range(len(R.end_pos)) if R.end_node[k] == node]
+                    th = []
+                    for k in ks:
+                        d = R.dirs[k]
+                        a = np.arctan2(b_in[0] * d[1] - b_in[1] * d[0], b_in @ d) % (2 * np.pi)
+                        th.append(a)
+                    order = [ks[i] for i in np.argsort(th)]
+                    if node == 1:
+                        order = order[::-1]
+                    for rank, k in enumerate(order):
+                        R.end_side[k] = 1 if rank == 0 else -1
             # Height evidence: a crossing shows a rope top ~2 diameters high in the core.
             rr = np.clip(R.pixels[:, 0], 0, H - 1)
             cc = np.clip(R.pixels[:, 1], 0, W - 1)
@@ -547,7 +630,7 @@ class CameraPerception(Perception):
             R.pairing = R.options[0][1] if R.options else {}
 
     @staticmethod
-    def _best_matching(R: _Region) -> dict:
+    def _best_matching(R: _Region) -> list:
         m = len(R.ends)
         if m < 2:
             return []
@@ -583,7 +666,11 @@ class CameraPerception(Perception):
                 for a, b in mm:
                     pairing[a] = b
                     pairing[b] = a
-                if m == 4:
+                if m == 4 and R.link is not None:
+                    # Two strands go through the band: each pair joins n1 to n2.
+                    if any(R.end_node[a] == R.end_node[b] for a, b in mm):
+                        score -= 2.0
+                elif m == 4:
                     # Branch attachment points in cyclic order around the center: a
                     # crossing pairs opposite branches, two touching strands pair
                     # neighbours. The height in the core says which one it is.
@@ -599,7 +686,7 @@ class CameraPerception(Perception):
     def _check(self, regions, edges, segments) -> list:
         problems = []
         for i, R in enumerate(regions):
-            if R.is_crossing and len(R.ends) == 4 and R.visits != 2:
+            if len(R.ends) >= 4 and R.visits != len(R.pairing) // 2:
                 problems.append(f"crossing region {i} visited {R.visits}x")
         used = {sg["edge"] for sg in segments if sg["edge"] is not None}
         unused_len = sum(e.length for i, e in enumerate(edges) if i not in used and i not in self._internal)
@@ -607,35 +694,46 @@ class CameraPerception(Perception):
             problems.append(f"{unused_len:.0f} px of skeleton not on the traced path")
         return problems
 
-    def _search_trace(self, regions, node_region, edges, w, max_combos: int = 400):
-        """Try branch pairings, best total straightness first, until the trace is a
-        single path that covers the skeleton and crosses every region twice."""
+    def _search_trace(self, regions, node_region, edges, w, max_combos: int = 60):
+        """Try branch pairings (best total straightness first). Each complete trace is
+        scored: problems (crossing region not crossed twice, skeleton left over),
+        crossing count of the traced path vs crossing regions, path length vs the
+        known rope length, and lost straightness. Returns the cheapest."""
         opts = [R.options[:3] if R.options else [(0.0, {})] for R in regions]
         combos = list(itertools.islice(itertools.product(*[range(len(o)) for o in opts]), 20000))
-        combos.sort(key=lambda c: -sum(opts[i][k][0] for i, k in enumerate(c)))
-        first = None
-        for rank, combo in enumerate(combos[:max_combos]):
+        tot = [sum(opts[i][k][0] for i, k in enumerate(c)) for c in combos]
+        order = np.argsort(-np.array(tot)) if combos else []
+        best = None
+        Lrope = self.config.rope.length
+        for rank, ci in enumerate(order[:max_combos]):
+            combo = combos[ci]
             for i, k in enumerate(combo):
                 regions[i].pairing = opts[i][k][1]
             try:
                 segments = self._trace(regions, node_region, edges, w)
             except _TraceFailure as exc:
-                if first is None:
-                    first = (None, [str(exc)])
+                if best is None:
+                    best = {"cost": 1e9, "segments": None, "problems": [str(exc)], "rank": rank}
                 continue
             problems = self._check(regions, edges, segments)
-            if not problems:
-                return segments, [], rank
-            if first is None or first[0] is None:
-                first = (segments, problems, combo)
-        if first is None:
-            return None, ["no pairing produced a path"], 0
-        if first[0] is not None:
-            for i, k in enumerate(first[2]):
-                regions[i].pairing = opts[i][k][1]
-            segments = self._trace(regions, node_region, edges, w)
-            return segments, self._check(regions, edges, segments), 0
-        return None, first[1], 0
+            n_cross = sum(R.n_cross for R in regions)
+            px = np.vstack([sg["px"] for sg in segments])
+            L = _cumlen(px)[-1] * self._m_per_px
+            sub = px[:: 2] if len(px) > 4 else px
+            n_diag = len(planar_diagram(np.c_[sub, np.zeros(len(sub))]).crossings)
+            cost = (100.0 * len(problems) + 5.0 * abs(n_diag - n_cross)
+                    + abs(L - Lrope) / (0.05 * Lrope) + (tot[order[0]] - tot[ci]))
+            if best is None or cost < best["cost"]:
+                best = {"cost": cost, "segments": segments, "problems": problems, "rank": rank,
+                        "pairings": [dict(R.pairing) for R in regions]}
+            if cost < 0.5:
+                break
+        if best is not None and best.get("pairings"):
+            for R, pr in zip(regions, best["pairings"]):
+                R.pairing = pr
+            # recompute visit counts for the chosen pairing
+            best["segments"] = self._trace(regions, node_region, edges, w)
+        return best
 
     def _trace(self, regions, node_region, edges, w):
         """Walk the rope from a terminal end to the other; returns path segments."""
@@ -711,10 +809,26 @@ class CameraPerception(Perception):
             d_out = R.dirs[k2]
             gap = np.linalg.norm(b - a)
             n = max(int(gap * 1.5), 3)
-            # Crossing regions: (nearly) straight chords, so that two passes paired
-            # with opposite branches always intersect; elsewhere a smooth Hermite.
-            tscale = 0.3 * gap if R.is_crossing else gap
-            br = _hermite(a, d_in * tscale, b, d_out * tscale, n)[1:-1]
+            mode = R.mode()
+            if R.link is not None and mode in ("bigon", "touch") and R.end_node[k] != R.end_node[k2]:
+                # Both strands run along the band. Offset this strand to the side
+                # opposite its entry side: in a bigon the strands then cross at both
+                # ends of the band; for touching strands, use the entry side instead.
+                n1, n2, band = R.link
+                ch_b = band if R.end_node[k] == 0 else band[::-1]
+                u = (n2 - n1) / max(np.linalg.norm(n2 - n1), 1e-9)
+                nrm = np.array([-u[1], u[0]])
+                sgn = -R.end_side[k] if mode == "bigon" else R.end_side[k]
+                mid = ch_b + sgn * 0.25 * w * nrm
+                pts = np.vstack([a, mid, b])
+                cl = _cumlen(pts)
+                uu = np.arange(0, cl[-1], 1.0)[1:]
+                br = np.stack([np.interp(uu, cl, pts[:, j]) for j in range(2)], 1)
+            else:
+                # Crossing regions: (nearly) straight chords, so that two passes paired
+                # with opposite branches always intersect; elsewhere a smooth Hermite.
+                tscale = 0.3 * gap if R.is_crossing else gap
+                br = _hermite(a, d_in * tscale, b, d_out * tscale, n)[1:-1]
             segments.append({"px": br, "edge": None, "region": ri if R.is_crossing else None})
             cur = nxt
         else:
@@ -782,36 +896,46 @@ class CameraPerception(Perception):
             if len(runs) != 2:
                 notes.append(f"region {ri}: {len(runs)} passes")
                 continue
-            passes = []
-            for run in runs:
-                mid = run[len(run) // 2]
-                # extend the pass along the path to +-ou_outer*w px of arc length
-                sel = np.where(np.abs(s_px - s_px[mid]) <= p.ou_outer_factor * w)[0]
-                passes.append(sel)
-            scores = []
-            for k in range(2):
-                own, other = passes[k], passes[1 - k]
-                dmin = np.min(np.linalg.norm(px[own][:, None] - px[other][None], axis=2), axis=1)
-                good = dmin > p.ou_inner_factor * w
-                hv = top[own][good]
-                # weight samples close to the other strand more
-                wts = np.exp(-dmin[good] / (1.5 * w))
-                scores.append(float(np.sum(hv * wts) / np.sum(wts)) if len(hv) else np.nan)
-            if np.all(np.isfinite(scores)):
-                over = int(np.argmax(scores))
+            if R.mode() == "bigon":
+                centers = [R.link[0], R.link[1]]
+                band_m = _cumlen(R.link[2])[-1] * self._m_per_px
+                rad = min(p.under_radius, 0.45 * band_m)
             else:
-                over = 0 if np.isfinite(scores[0]) else 1
-            notes.append(f"x{ri}:dz={1000 * abs(scores[0] - scores[1]):.1f}mm" if np.all(np.isfinite(scores))
-                         else f"x{ri}:ou-uncertain")
-            center = R.center
-            dc = np.linalg.norm(px - center, axis=1) * self._m_per_px
-            for k in range(2):
-                sel = passes[k]
-                near = sel[dc[sel] <= p.under_radius]
-                if k == over:
-                    zc[near] = np.maximum(zc[near], 2.2 * r)
-                else:
-                    zc[near] = r
+                centers = [R.center]
+                rad = p.under_radius
+            all_passes, diffs = [], []
+            for ci, center in enumerate(centers):
+                passes, scores = self._pass_scores(px, s_px, top, runs, center, w)
+                all_passes.append(passes)
+                diffs.append(scores[0] - scores[1] if np.all(np.isfinite(scores)) else np.nan)
+            overs = [0 if not np.isfinite(d) or d >= 0 else 1 for d in diffs]
+            if len(centers) == 2:
+                # Collapsed bigon: decide jointly. Where the strands swap places on top
+                # (twisted bigon, as in an overhand) the band height dips mid-way.
+                twisted = self._band_dips(R.link[2], height, w)
+                d0 = 0.0 if not np.isfinite(diffs[0]) else diffs[0]
+                d1 = 0.0 if not np.isfinite(diffs[1]) else diffs[1]
+                if min(abs(d0), abs(d1)) < p.ou_confident:
+                    # One end is ambiguous: let the confident end decide, and the band
+                    # profile say whether the other end has the same strand on top.
+                    if twisted:  # over strand differs: maximize d0 - d1
+                        o0 = 0 if d0 - d1 >= 0 else 1
+                        overs = [o0, 1 - o0]
+                    else:  # same strand on top at both ends
+                        o0 = 0 if d0 + d1 >= 0 else 1
+                        overs = [o0, o0]
+                    notes.append(f"x{ri}:bigon{'-twisted' if twisted else ''}-prior")
+            for ci, center in enumerate(centers):
+                notes.append(f"x{ri}.{ci}:dz={1000 * abs(diffs[ci]):.1f}mm" if np.isfinite(diffs[ci])
+                             else f"x{ri}.{ci}:ou-uncertain")
+                dc = np.linalg.norm(px - center, axis=1) * self._m_per_px
+                for k in range(2):
+                    sel = all_passes[ci][k]
+                    near = sel[dc[sel] <= rad]
+                    if k == overs[ci]:
+                        zc[near] = np.maximum(zc[near], 2.2 * r)
+                    else:
+                        zc[near] = r
         # xy: intersect each pixel ray with the plane at the centerline height.
         uv = np.stack([px[:, 1], px[:, 0]], 1)
         pts = self._ray_plane(cam, uv, zc, plane)
@@ -830,6 +954,47 @@ class CameraPerception(Perception):
         u2 = np.linspace(0, s2[-1], n)
         out = np.stack([np.interp(u2, s2, dense[:, k]) for k in range(3)], 1)
         return out, notes
+
+    def _pass_scores(self, px, s_px, top, runs, center, w):
+        """Over/under evidence at one crossing: for each of the two passes, the mean
+        rope-top height just outside the other strand's footprint, weighted toward
+        the crossing. The over strand is still raised there; the under strand lies
+        on the table."""
+        p = self.p
+        passes, mids = [], []
+        for run in runs:
+            mid = run[int(np.argmin(np.linalg.norm(px[run] - center, axis=1)))]
+            sel = np.where(np.abs(s_px - s_px[mid]) <= p.ou_outer_factor * w)[0]
+            passes.append(sel)
+            mids.append(mid)
+        scores = []
+        for k in range(2):
+            own, other = passes[k], passes[1 - k]
+            dmin = np.min(np.linalg.norm(px[own][:, None] - px[other][None], axis=2), axis=1)
+            darc = np.abs(s_px[own] - s_px[mids[k]])
+            good = (dmin > p.ou_inner_factor * w) & (darc <= p.ou_outer_factor * w)
+            hv = top[own][good]
+            dg = darc[good]
+            wts = np.exp(-(dg - (dg.min() if len(dg) else 0.0)) / (p.ou_decay_factor * w))
+            scores.append(float(np.sum(hv * wts) / np.sum(wts)) if len(hv) else np.nan)
+        return passes, scores
+
+    def _band_dips(self, band: np.ndarray, height: np.ndarray, w: float) -> bool:
+        """True if the rope-top height along a band of two stacked strands drops
+        clearly below 'two diameters' in its middle (the strands change places)."""
+        H, W = height.shape
+        rr = np.clip(np.round(band[:, 0]).astype(int), 1, H - 2)
+        cc = np.clip(np.round(band[:, 1]).astype(int), 1, W - 2)
+        win = np.stack([height[rr + a, cc + b] for a in (-1, 0, 1) for b in (-1, 0, 1)], 1)
+        prof = np.nanmax(np.where(np.isfinite(win), win, -np.inf), axis=1)
+        prof = ndi.median_filter(prof, size=3, mode="nearest")
+        n = len(prof)
+        if n < 6:
+            return True
+        mid = prof[int(0.2 * n): int(0.8 * n) + 1]
+        ends = np.r_[prof[: max(int(0.2 * n), 1)], prof[int(0.8 * n):]]
+        d = self.config.rope.diameter
+        return bool(np.min(mid) < np.median(ends) - self.p.bigon_dip * d)
 
     @staticmethod
     def _ray_plane(cam: CameraModel, uv: np.ndarray, zc: np.ndarray, plane) -> np.ndarray:
