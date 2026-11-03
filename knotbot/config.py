@@ -99,9 +99,18 @@ class ControlConfig:
 
 @dataclass
 class SimConfig:
-    timestep: float = 0.002
-    solver: str = "CG"
+    # "pbd": position-based rope (knotbot/sim/pbd.py) that holds tight knots without
+    # strands passing through each other. "mujoco": the earlier capsule-chain cable,
+    # kept for comparison; it cannot hold a tight knot (docs/design.md section 3).
+    engine: str = "pbd"
+    timestep: float = 0.002  # MuJoCo engine only
+    solver: str = "CG"  # MuJoCo engine only
     settle_time: float = 1.5  # s, settle the generated knot before the episode
+    pbd_timestep: float = 0.0005  # s per substep
+    pbd_iterations: int = 10
+    pbd_spacing: float = 0.01  # m between rope particles (about one diameter)
+    pbd_bend: float = 0.02  # weak bending stiffness factor (soft cotton rope)
+    pbd_damping: float = 2.0  # 1/s velocity damping (air drag-like; negligible force at 5 cm/s)
 
 
 @dataclass

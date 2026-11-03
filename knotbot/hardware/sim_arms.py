@@ -1,4 +1,4 @@
-"""Simulated two-arm hardware (`ArmPair`) on top of the MuJoCo rope simulator.
+"""Simulated two-arm hardware (`ArmPair`) on top of the rope simulator (`config.sim.engine`).
 
 The grippers are kinematic (mocap) points: there is no arm model, no joint
 limits or arm dynamics beyond the reach disc and max lift from WorkspaceConfig.
@@ -17,7 +17,8 @@ from knotbot.core.types import CameraModel, ForceSample, SensorFrame
 from knotbot.hardware.base import ArmPair, GraspOutcome
 from knotbot.sim.rope_model import ROPE_MARGIN
 from knotbot.sim.sensors import CameraNoise, ForceSensor
-from knotbot.sim.simulator import RopeSim, closest_point_on_segments_xy
+from knotbot.sim.pbd_simulator import make_sim
+from knotbot.sim.simulator import closest_point_on_segments_xy
 
 N_ARMS = 2
 
@@ -29,7 +30,7 @@ class SimArmPair(ArmPair):
     def __init__(self, config: Config, initial_centerline: np.ndarray, seed: int = 0):
         self.cfg = config
         self.workspace = config.workspace
-        self.sim = RopeSim(config, initial_centerline, seed=seed)
+        self.sim = make_sim(config, initial_centerline, seed=seed)
         self.substeps = max(1, int(round(config.control.control_period / self.sim.timestep)))
         self.control_period = self.substeps * self.sim.timestep
         root = np.random.default_rng(seed)
