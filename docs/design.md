@@ -12,6 +12,8 @@ measured on the real rope, load cell, camera and arms.
 | Force | Wrist **load cell** on each arm. Tension limit is configurable (`ControlConfig.force_limit`), starting at **5 N**. Limits from **2 N to 20 N** are tested, because rope-on-rope friction may need more than 5 N. |
 | Rope | Soft braided cotton, **0.8 m**, **10 mm** thick, both ends free. Length is a single config value (`RopeConfig.length`) because inexpensive arms have limited reach. |
 | Lift | The arms may lift the rope up to **5 cm** (`WorkspaceConfig.max_lift`). |
+| Method (later decision) | **Clump pulling.** Grab a strand in the knot and pull it outward. If it doesn't budge before the force limit, switch to a different strand. The camera only finds the clump, graspable strands and the rope ends; it does not trace the rope. |
+| Hardware | The code must be ready to plug into real arms, grippers, load cells and an RGB-D camera, behind a safety layer. The code is reviewed by an independent agent. |
 | Reported numbers | Both versions are reported. **Camera-based perception is the main result**; oracle (true rope position plus noise) is an upper bound only. |
 | Simulation targets | Oracle: ≥ 95 % over 200 knots. Camera: ≥ 85 % (the owner's starting judgement, not a standard). Both are measured on **held-out knots that were not used for tuning**. |
 
@@ -85,7 +87,8 @@ pull loop runs in `control/`, so the stop rule is identical in simulation and on
 |---|---|---|
 | Cable model vs braided cotton (internal friction, plasticity, flattening) | Loop opening and cinching behaviour | Stiffness and friction sweeps; parameters marked uncalibrated |
 | Friction (rope–table, rope–rope) | Decides whether a pull slides or tightens the knot | Sweep in results |
-| Ideal weld grasp | Real grippers slip, pinch two strands, or miss | Slip force threshold, placement noise, miss probability |
+| Ideal weld grasp | Real grippers slip, pinch two strands, or miss. The sim ignores jaw angle and grasp height, and always takes the top strand | Slip force threshold, placement noise, miss probability; the real layer passes jaw angle and height to the drivers |
+| Knot cinching | In the sim, a knot pulled tight crushes through soft contacts before load-cell tension rises above ~1 N. A real knot builds tension | Force-limit results from the sim understate what the limit does on hardware; the end-pull test also requires the camera to confirm |
 | Rendered images | No glare, shadows, arm occlusion; depth sensor noise structure differs | Noise, quantization, lighting jitter; grippers parked out of view while capturing |
 | Load cell | Bias drift, gripper/arm dynamics, cable drag | Bias, lag, noise, quantization model |
 | Arm kinematics | No arm model; only a reach circle per arm | Reach check before every move |
@@ -163,7 +166,11 @@ pull loop runs in `control/`, so the stop rule is identical in simulation and on
   independent per pixel: no flying pixels, multipath or holes along edges. Arms do not block the
   view. The camera is exactly overhead.
 
-## 8. Moves, controller and baseline planner (`control/`, `planner/`)
+## 8. Moves, controller and the first (trace-based) planner (`control/`, `planner/baseline.py`)
+
+> **Superseded for the machine by the clump method (§9).** This planner traces the whole rope and
+> needs a full knot diagram from the camera. It is kept for comparison, and its held-out results
+> are in `results.md`.
 
 **One move** (`core.types.Move`):
 1. Optional anchor grasp.
@@ -234,3 +241,85 @@ without recovery.
 - arm–arm collisions, where the only safeguard is a 3.5 cm keep-out around the anchor;
 - real arm kinematics instead of reach disks;
 - how real rope slides on a real table.
+
+## 9. The clump-pulling method (`planner/clump.py`, `control/end_pull.py`, `perception/clump_view.py`)
+
+This is the method chosen by the project owner. Force feedback, not a full rope map, decides what
+happens.
+
+**What the camera provides** (`clump_view`), with no tracing:
+- the rope surface as 3D points;
+- **crossing spots**: connected regions where rope lies on rope (rope top more than 1.5 diameters
+  above the table);
+- the rope **ends**: skeleton end points;
+- for any grasp point, a **jaw angle** across the local rope direction (from nearby rope points
+  at the same height) and the **grasp height** (rope top minus one radius).
+
+**The loop:**
+1. **End-pull test.** If there are at most 2 crossing spots, each no larger than one simple
+   crossing, and two ends are visible, run the end-pull test. Otherwise do a strand pull.
+   - Measured in simulation on dev ropes: one crossing makes a 3.4–5.2 cm² spot, and two merged
+     crossings make a 6.7–16 cm² spot. The threshold is 6 cm².
+   - The reason: a knot needs at least 3 crossings, and a tight knot whose crossings merge
+     becomes one large spot.
+2. **Strand pull.**
+   - Grasp a point near the clump center, top strands first, with the jaws across the rope.
+   - Lift 3 cm and pull 8 cm outward from the clump center under `control.force_limit`.
+   - **Doesn't budge:** if the force limit stops the pull before it has moved 2 cm, the whole
+     spot is blocked and the next pull uses a **different strand**. This is the owner's rule.
+   - A slip blocks only that strand and direction.
+   - If every strand is blocked, the oldest half of the blocks is forgotten, because the rope
+     has changed since.
+3. **End-pull test** (`end_pull_test`). Grab both ends (each arm takes the end on its own side
+   when it can reach it) and pull them toward goals 0.93 × rope length apart under a lower
+   limit of 3 N.
+   - A knotted 0.8 m rope cannot get its ends that far apart: a tight overhand uses about
+     10–13 cm of rope.
+   - Even when the grippers get there, the camera must then see **zero** crossing spots.
+     Otherwise the result is `camera_disagrees`. This catches a rope sliding through closed
+     jaws.
+   - After a failed test, the robot makes 2 strand pulls before testing again, with at most 3
+     failed tests per episode, because each failed test tightens the knot slightly.
+4. **Recovery moves:**
+   - If an end is out of reach of the arm on the far side, the near arm drags that end across.
+   - If only one end is visible, it is dragged away from the clump to expose the hidden one.
+5. **Stopping:** the episode ends when the rope is confirmed untied, the move budget (20) runs
+   out, there are 3 errors in a row, or there are no candidates. A hardware `SafetyStop` always
+   ends it.
+
+**Known limits:**
+- If a rope end lies against another strand, the camera does not see it as an end, and the robot
+  cannot confirm "untied" even when there is no knot. This happened on dev ropes.
+- In simulation the knotted end-pull tests end through soft-contact crushing, not through rising
+  tension (see §4). On hardware the force limit is what stops them.
+
+## 10. Hardware layer (`hardware/drivers.py`, `calibration.py`, `real.py`, `mock.py`, `run_robot.py`)
+
+See `docs/hardware.md` for bring-up. Design points:
+- **Drivers.** Four small vendor-specific classes (arm, gripper, load cell, RGB-D camera), each in
+  its own native frame and in SI units. Everything above them is shared and tested.
+- **Calibration.** Least-squares rigid fits:
+  - camera pose from table markers;
+  - arm base poses from the tool point touched onto markers;
+  - load-cell zero, scale and mounting rotation.
+
+  Nearly collinear marker sets are rejected. The reach checks use the calibrated arm bases.
+- **Setpoint motion.** Each arm follows a setpoint that advances by at most speed × period. A
+  lagging or deadbanded servo therefore still converges. A tracking error above 20 mm means the
+  arm is blocked, which trips the rig.
+- **Fail-safe.** A hard force limit, any driver fault or exception, a blocked arm, a motion
+  timeout, or arms coming too close to each other all lead to one path:
+  1. stop both arms;
+  2. open both grippers;
+  3. latch the rig.
+
+  While latched nothing moves. `SafetyStop` is re-raised through every layer, so the operator
+  always sees it.
+- **Guarded release.** Release lowers the held point only until the tension rises (it rests on
+  something), then opens. It never presses one strand into another.
+- **Settings checks.** The force limits must be below the hard limit. The rope length must fit
+  the end-pull test inside the workspace. Running without force feedback needs an explicit flag.
+- **Physical test protocol.** `run_robot --trials N`: the operator sets up each knot and judges
+  each result. Output is a CSV plus a per-episode folder with every frame and every force trace.
+- **Independent review.** The hardware layer was reviewed by an independent agent. Every finding
+  has a regression test in `tests/test_review_regressions.py`.

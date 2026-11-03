@@ -1,6 +1,8 @@
 # Project Brief: Knot-Untying Machine, Software Stage 1
 
-Status: **draft for approval**. Nothing beyond this document has been built.
+Status: **approved; implemented.** This was the plan before building. For what was built, see
+`docs/design.md`, `docs/hardware.md` and `docs/results.md`. The owner later chose the clump-pulling
+method (design §9).
 
 ---
 
