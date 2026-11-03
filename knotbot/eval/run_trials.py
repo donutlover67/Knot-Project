@@ -53,6 +53,8 @@ class TrialSpec:
     record_frames: bool = False  # keep top-view images per move (for visualization)
     max_moves: int | None = None
     planner: str = "baseline"  # "baseline" (trace the knot) | "clump" (pull strands on the clump)
+    knot: str = "tight"  # "tight": loose knot pulled tight on its tails, released, laid out | "loose"
+    tighten_force: float = 10.0  # N on the tails when making a tight knot
     verify_pull_apart: bool = False  # after the episode, pull both ends apart (sim-only cross-check)
 
 
@@ -117,8 +119,17 @@ def run_trial(spec: TrialSpec) -> dict:
 
         knot_kw = {k.split(".")[1]: v for k, v in spec.overrides.items() if k.startswith("knot.")}
         params = KnotParams(**knot_kw) if knot_kw else None
-        gk = generate_overhand(spec.seed, cfg.rope, cfg.workspace, params=params)
-        arms = SimArmPair(cfg, gk.centerline, seed=spec.seed)
+        if spec.knot == "tight":
+            if cfg.sim.engine != "pbd":
+                raise ValueError("tight knots need the PBD rope engine (MuJoCo lets them pass through themselves)")
+            from knotbot.knots.tighten import tight_overhand
+
+            start_shape = tight_overhand(spec.seed, cfg, force=spec.tighten_force).centerline
+        elif spec.knot == "loose":
+            start_shape = generate_overhand(spec.seed, cfg.rope, cfg.workspace, params=params).centerline
+        else:
+            raise ValueError(f"unknown knot format {spec.knot!r}")
+        arms = SimArmPair(cfg, start_shape, seed=spec.seed)
         start = _gt(arms)
         rec["start"] = start
         if not start["knotted"]:
@@ -277,6 +288,8 @@ def main(argv=None) -> None:
     ap.add_argument("--override", nargs="*", default=[], help="section.name=value, e.g. rope.friction_rope=0.8")
     ap.add_argument("--max-moves", type=int, default=None)
     ap.add_argument("--planner", default="baseline", choices=["baseline", "clump"])
+    ap.add_argument("--knot", default="tight", choices=["tight", "loose"])
+    ap.add_argument("--tighten-force", type=float, default=10.0)
     ap.add_argument("--verify", action="store_true", help="pull both ends apart after each episode")
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--out", required=True)
@@ -295,7 +308,8 @@ def main(argv=None) -> None:
                     specs.append(TrialSpec(seed=seed, perception=p, force_feedback=(ff == "on"),
                                            force_limit=lim, overrides=dict(overrides),
                                            max_moves=args.max_moves, verify_pull_apart=args.verify,
-                                           planner=args.planner))
+                                           planner=args.planner, knot=args.knot,
+                                           tighten_force=args.tighten_force))
     out = Path(args.out) / "trials.jsonl"
     meta = {"argv": sys.argv, "n_specs": len(specs), "started": time.strftime("%Y-%m-%d %H:%M:%S")}
     try:

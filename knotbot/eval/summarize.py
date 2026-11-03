@@ -47,6 +47,7 @@ def condition_key(rec: dict) -> tuple:
     s = rec["spec"]
     lim = s["force_limit"] if s["force_feedback"] else None
     p = s["perception"] + (" + clump planner" if s.get("planner") == "clump" else "")
+    p += f", {s.get('knot', 'loose')} knots" + (f" ({s.get('tighten_force'):g} N)" if s.get("knot") == "tight" else "")
     return (p, s["force_feedback"], lim, json.dumps(s.get("overrides", {}), sort_keys=True))
 
 

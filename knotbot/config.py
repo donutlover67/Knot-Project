@@ -109,7 +109,8 @@ class SimConfig:
     pbd_timestep: float = 0.0005  # s per substep
     pbd_iterations: int = 10
     pbd_spacing: float = 0.01  # m between rope particles (about one diameter)
-    pbd_bend: float = 0.02  # weak bending stiffness factor (soft cotton rope)
+    pbd_bend: float = 0.001  # very weak bending (soft cotton). Higher values (0.005+) make released tight
+    # knots spring open and can even untie themselves, which a real cotton knot does not do.
     pbd_damping: float = 2.0  # 1/s velocity damping (air drag-like; negligible force at 5 cm/s)
 
 

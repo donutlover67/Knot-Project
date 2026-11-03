@@ -149,13 +149,18 @@ def test_strands_cannot_pass_through_each_other():
     c0 = planar_diagram(sim.rope_centerline()).crossings
     assert len(c0) == 1
     over_first = c0[0].over_s > c0[0].under_s
+    split = 0.5 * cfg.rope.length  # strand A is the first half, the dragged strand is near the end
+
+    def original(c):  # the crossing between strand A and the dragged strand (new self-crossings of the
+        return min(c.over_s, c.under_s) < split <= max(c.over_s, c.under_s)  # limp tail are allowed)
     n = len(sim.rope_centerline())
     sim.attach(0, n - 2, 1.0)  # the free end of the strand that lies on top
     for _ in range(30):  # drag it 15 cm across at 0.2 m/s, at table height
         _move(sim, 0, np.array([0.005, 0.0, 0.0]), 0.2)
         d = planar_diagram(sim.rope_centerline())
         for c in d.crossings:
-            assert (c.over_s > c.under_s) == over_first
+            if original(c):
+                assert (c.over_s > c.under_s) == over_first
         assert sim.min_nonadjacent_distance() > 0.6 * cfg.rope.diameter
 
 

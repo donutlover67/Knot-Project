@@ -123,7 +123,11 @@ def test_length_preserved_and_lift_force(straight_arms):
     assert np.allclose(reads.mean(0), F + arms.force_sensors[1].bias, atol=0.05)
     arms.release(1)
     assert not arms.is_holding(1)
-    assert sim.rope_centerline()[:, 2].max() < cfg.rope.radius + 0.004
+    # Back on the table: nothing floats. A limp rope end can fold back and lie on its own strand
+    # (or on two strands piled up), so after it has settled allow two strands' height.
+    for _ in range(50):
+        arms.hold()
+    assert sim.rope_centerline()[:, 2].max() < cfg.rope.radius + 2 * cfg.rope.diameter + 0.005
     assert arms.gripper_position(1)[2] > 0.2  # parked above the work area
 
 
