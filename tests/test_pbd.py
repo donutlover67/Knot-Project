@@ -89,8 +89,9 @@ def test_lifted_end_carries_its_weight():
 
 
 @pytest.mark.parametrize("seed", [100003, 3])
-def test_tight_overhand_holds_at_20N(seed):
-    """Pull both tails outward along themselves until 20 N: the knot cinches but stays knotted."""
+def test_tight_overhand_holds_at_50N(seed):
+    """Pull both tails outward along themselves until 50 N (twice the grip-slip limit): the knot
+    cinches but stays knotted, and strands never pass through each other."""
     cfg = Config()
     sim = PBDRopeSim(cfg, generate_overhand(seed, cfg.rope, cfg.workspace).centerline)
     sim.settle(1.0)
@@ -119,14 +120,14 @@ def test_tight_overhand_holds_at_20N(seed):
         for _ in range(n_sub):
             sim.step(1)
         f = max(np.linalg.norm(sim.weld_force(0)), np.linalg.norm(sim.weld_force(1)))
-        if f > 20:
+        if f > 50:
             break
-    assert f > 20, "the knot never jammed"
+    assert f > 50, "the knot never jammed"
     r = knot_report(sim.rope_centerline())
     assert r.knotted
     assert r.knot_core_length < 0.2  # tight: the knot now uses little rope
-    assert sim.min_nonadjacent_distance() > 0.6 * cfg.rope.diameter
-    assert sim.rope_length() == pytest.approx(cfg.rope.length, rel=0.01)
+    assert sim.min_nonadjacent_distance() > 0.8 * cfg.rope.diameter
+    assert sim.rope_length() == pytest.approx(cfg.rope.length, rel=0.02)  # ~1% stretch at 50 N
 
 
 def test_strands_cannot_pass_through_each_other():

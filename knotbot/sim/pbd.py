@@ -226,6 +226,9 @@ def substep(x, v, w, pins, pin_pos, ci, cj, h, iters, l0, r, g, mu_table, mu_rop
                 p[i + 2, 0] -= w[i + 2] * f_ * ex
                 p[i + 2, 1] -= w[i + 2] * f_ * ey
                 p[i + 2, 2] -= w[i + 2] * f_ * ez
+        # Exact inextensibility first, contacts last: under high tension the chain solve must not
+        # get the final word, or it pushes strands back into each other inside a jammed knot.
+        _chain_project(p, w, l0, 2, pins, force, h, nrm, Cb, ab, bb, cb_, lamb, cpb, dpb)
         for cc in range(nc):  # rope-rope contact with friction
             i = ci[cc]
             j = cj[cc]
@@ -296,7 +299,6 @@ def substep(x, v, w, pins, pin_pos, ci, cj, h, iters, l0, r, g, mu_table, mu_rop
                 f_ = mu_table * dn / tl
                 p[i, 0] -= dx * f_
                 p[i, 1] -= dy * f_
-        _chain_project(p, w, l0, 2, pins, force, h, nrm, Cb, ab, bb, cb_, lamb, cpb, dpb)
     ih = 1.0 / h
     for i in range(n):
         for k in range(3):
