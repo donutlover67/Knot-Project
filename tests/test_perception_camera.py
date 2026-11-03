@@ -124,3 +124,31 @@ def test_camera_reports_failure_without_rope():
     depth[hole] = CFG.camera.height
     obs = CameraPerception(CFG).perceive(SensorFrame(rgb=rgb, depth=depth, camera=cam))
     assert not obs.valid
+
+
+def _hairpin_curve(gap=0.0102, leg=0.10, length=0.8):
+    """Rope folded back on itself with touching legs (a hairpin), then turning away."""
+    from knotbot.perception.synthetic import resample_polyline
+    from knotbot.topology.diagram import arc_length
+    a = np.stack([np.linspace(-0.30, 0.05, 200), np.zeros(200)], 1)
+    th = np.linspace(np.pi / 2, -np.pi / 2, 40)
+    fold = np.stack([0.05 + gap / 2 * np.cos(th), -gap / 2 + gap / 2 * np.sin(th)], 1)
+    b = np.stack([np.linspace(0.05, 0.05 - leg, 100), np.full(100, -gap)], 1)
+    R, c0 = 0.03, np.array([0.05 - leg, -gap - 0.03])
+    th2 = np.linspace(np.pi / 2, np.pi, 30)
+    turn = np.stack([c0[0] + R * np.cos(th2), c0[1] + R * np.sin(th2)], 1)
+    pts = np.vstack([a, fold, b, turn])
+    rest = length - arc_length(np.c_[pts, np.zeros(len(pts))])[-1]
+    d = (pts[-1] - pts[-2]) / np.linalg.norm(pts[-1] - pts[-2])
+    pts = np.vstack([pts, pts[-1] + np.linspace(0, rest, 100)[1:, None] * d])
+    pts = resample_polyline(pts, 0.003)
+    return np.c_[pts, np.full(len(pts), CFG.rope.radius)]
+
+
+def test_camera_hairpin_never_confidently_wrong():
+    # Mid-episode states often contain a fold whose two legs touch; the mask then
+    # merges them into one dead-end branch. Perception must not report a wrong diagram.
+    c = _hairpin_curve()
+    res = _run([c, c, c], seed0=0)
+    assert all(m["topology_correct"] or not m["valid"] for m in res)
+    assert sum(m["topology_correct"] for m in res) >= 2
