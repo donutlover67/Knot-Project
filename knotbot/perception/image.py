@@ -2,22 +2,40 @@
 
 Pipeline (see :class:`CameraPerception`):
 
-1. Rope mask = "blue" chromaticity (lighting-invariant ratio test) AND height above a
-   robustly fitted table plane, cleaned with morphology; small blobs dropped.
-2. Skeleton (skimage) -> pixel graph (endpoint / junction clusters joined by pixel
-   chains). Short spurs are pruned. Junctions joined by a short edge are merged into
-   one crossing region when together they have 4 branches (an X that the skeleton
-   split into two T's).
-3. At each region the branches are paired by a maximum "straightness" matching
-   (local branch directions over ~15 px) so the rope goes straight through crossings.
-   The rope is traced from one endpoint to the other; every crossing region must be
-   traversed exactly twice.
-4. Heights: rope-top height from depth, centerline z = top - r. At each crossing the
-   pass whose pixels just outside the other strand's footprint are higher is OVER;
-   the under pass gets z = r there. xy comes from intersecting each pixel's ray with
-   the plane z = centerline height (the silhouette center of a cylinder lies on the
-   ray through its axis), which removes the perspective bias of using the top surface.
-5. Light smoothing, resample to ~1 cm, planar diagram.
+1. Rope mask = "blue" chromaticity test ((b - max(r, g)) / max(rgb): invariant to
+   light intensity) AND height above a robustly fitted table plane (5-80 mm),
+   cleaned with morphology; small blobs dropped. Missing depth trusts color.
+2. Strands lying side by side are split along the height valley between them
+   (not near stacked crossings). Skeleton (skimage) -> pixel graph: endpoint and
+   junction clusters joined by pixel chains. Short spurs are pruned.
+3. Junction regions: junctions joined by a very short edge are one junction. The
+   remaining T junctions (3 branches) are halves of shallow X crossings, or of a
+   collapsed bigon (two strands stacked along a band), so pairs of T's joined by an
+   edge are merged ("link" regions) - several merge hypotheses are tried.
+4. At each region the branches are paired. Compact regions: maximum straightness
+   (local directions over ~14 px) plus a height test: a rope top ~2 diameters high
+   in the core means the strands cross (opposite branches pair), else they only
+   touch (neighbouring branches pair). Link regions: each strand runs through the
+   band; leaving on its entry side means a bigon (2 crossings), else 1 crossing.
+5. Trace from one rope end to the other through the pairings. Pairing combinations
+   are searched best-first and scored (every region traversed the right number of
+   times, all skeleton used, path crossings == crossings the image shows, path length
+   vs the known rope length, straightness). Two pieces separated by a small gap are
+   joined if their ends face each other.
+6. Heights: rope-top height from depth, centerline z = top - r. At each crossing the
+   pass whose top is higher just outside the other strand's footprint (nearest the
+   crossing) is OVER; the under pass gets z = r there, the over pass >= 2.2 r. In a
+   bigon an ambiguous end follows the other end (strands swap on top when the band
+   height dips mid-way, as in a twisted bigon of an overhand). xy comes from
+   intersecting each pixel's ray with the plane at the centerline height (the
+   silhouette center of a cylinder lies on the ray through its axis), which removes
+   the perspective bias of using the top surface.
+7. Light smoothing (3 mm), resample to ~1 cm, planar diagram.
+
+valid=False (with the reason in `notes`) when: no rope, not exactly two rope ends,
+a crossing region not traversed the expected number of times, skeleton left off the
+path, the path's crossings disagree with the crossings seen in the image, or the
+path length is off the rope length by more than `length_tolerance`.
 
 No MuJoCo; only numpy / scipy / scikit-image.
 """
@@ -62,6 +80,7 @@ class CameraPerceptionParams:
     smooth_sigma: float = 0.003  # m, smoothing of the traced path before resampling
     spacing: float = 0.01  # m, output point spacing
     length_tolerance: float = 0.25  # relative path length error for valid
+    short_path_tolerance: float = 0.025  # path shorter than rope by more -> invalid (tuned in sim)
     max_bridge_factor: float = 4.0
     ou_confident: float = 0.0025  # m; over/under height difference considered decisive
     bigon_dip: float = 0.3  # band height dip (* diameter) that marks a twisted bigon
@@ -399,6 +418,10 @@ class CameraPerception(Perception):
         Lrope = self.config.rope.length
         if abs(L - Lrope) > p.length_tolerance * Lrope:
             problems.append(f"path length {L:.3f} m vs rope {Lrope:.3f} m")
+        elif L < (1.0 - p.short_path_tolerance) * Lrope:
+            # A path through a knot that is clearly shorter than the rope has almost
+            # always cut a corner (a wrong pairing skipped part of a loop).
+            problems.append(f"path {1000 * (Lrope - L):.0f} mm shorter than the rope")
         n_expected = sum(R.n_cross for R in regions)
         diag = planar_diagram(centerline)
         notes = ([f"non-greedy pairing (rank {alt})"] if alt else []) + [
