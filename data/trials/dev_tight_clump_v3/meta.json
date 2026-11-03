@@ -1,0 +1,32 @@
+{
+ "argv": [
+  "/home/user/Knot-Project/knotbot/eval/run_trials.py",
+  "--set",
+  "dev",
+  "--n",
+  "12",
+  "--start",
+  "600",
+  "--perception",
+  "camera",
+  "--planner",
+  "clump",
+  "--knot",
+  "tight",
+  "--ff",
+  "on",
+  "--limits",
+  "10",
+  "15",
+  "20",
+  "--max-moves",
+  "20",
+  "--workers",
+  "4",
+  "--out",
+  "runs/dev_tight_clump_v3"
+ ],
+ "n_specs": 36,
+ "started": "2026-11-03 22:24:39",
+ "commit": "e4e52b3cbf0c7c58dd16e29956d3a064ef426a53"
+}

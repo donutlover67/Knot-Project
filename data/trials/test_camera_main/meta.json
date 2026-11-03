@@ -1,0 +1,23 @@
+{
+ "argv": [
+  "/home/user/Knot-Project/knotbot/eval/run_trials.py",
+  "--set",
+  "test",
+  "--n",
+  "200",
+  "--perception",
+  "camera",
+  "--ff",
+  "on",
+  "off",
+  "--limits",
+  "5",
+  "--workers",
+  "2",
+  "--out",
+  "runs/test_camera_main"
+ ],
+ "n_specs": 400,
+ "started": "2026-11-03 04:18:48",
+ "commit": "a25c6d093764ec2f10277e91e9503fc361bc5d2f"
+}
