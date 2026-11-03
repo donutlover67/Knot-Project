@@ -320,6 +320,27 @@ class CameraPerception(Perception):
                 break
         return self._choose(results)
 
+    def rough_rope_points(self, frame: SensorFrame, max_points: int = 4000) -> Optional[np.ndarray]:
+        """Rope mask pixels as world points (x, y, height of rope top above the table).
+
+        No tracing: this works even when the rope cannot be traced (stacked or
+        touching strands) and is meant for recovery moves.
+        """
+        try:
+            mask, height, ok, _plane = self._mask(frame)
+        except Exception:
+            return None
+        sel = mask & ok & np.isfinite(height)
+        if sel.sum() < 20:
+            return None
+        vv, uu = np.nonzero(sel)
+        if len(vv) > max_points:
+            k = np.linspace(0, len(vv) - 1, max_points).astype(int)
+            vv, uu = vv[k], uu[k]
+        uv = np.stack([uu, vv], 1).astype(float)
+        P = frame.camera.unproject(uv, frame.depth[vv, uu].astype(float))
+        return np.c_[P[:, :2], height[vv, uu]]
+
     def _choose(self, results) -> Observation:
         """Pick among the per-mode observations. A valid one wins; if two modes are
         valid but disagree on the crossings, report invalid (better than a confident

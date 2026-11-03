@@ -33,6 +33,7 @@ from knotbot.control.pull_controller import execute_move
 from knotbot.core.types import MoveResult, MoveStatus, Observation
 from knotbot.hardware.base import ArmPair
 from knotbot.perception.base import Perception
+from knotbot.planner.recovery import recovery_move
 
 IsDone = Callable[[Observation], bool]
 OnMove = Callable[[int, Observation, MoveResult, ArmPair], None]
@@ -64,6 +65,8 @@ def _observe(arms: ArmPair, perception: Perception, retries: int, counter: list[
         frame = arms.capture()
         obs = perception.perceive(frame)
         counter[0] += 1
+        counter.append(frame)  # keep only the latest frame (for recovery moves)
+        del counter[1:-1]
         if obs.valid:
             return obs
     return obs
@@ -72,7 +75,8 @@ def _observe(arms: ArmPair, perception: Perception, retries: int, counter: list[
 def run_episode(arms: ArmPair, perception: Perception, planner: Any, config: Config,
                 is_done: Optional[IsDone] = None, on_move: Optional[OnMove] = None,
                 max_moves: Optional[int] = None, *, capture_retries: int = 2,
-                step_callback=None, max_errors: int = 3) -> EpisodeResult:
+                step_callback=None, max_errors: int = 3,
+                max_recoveries: int = 3) -> EpisodeResult:
     """Run one untying episode. `planner` needs `propose(obs, history) -> list[Move]`."""
     is_done = is_done or no_crossings
     max_moves = config.control.max_moves if max_moves is None else int(max_moves)
@@ -83,13 +87,35 @@ def run_episode(arms: ArmPair, perception: Perception, planner: Any, config: Con
     obs: Optional[Observation] = None
     termination, notes = "", ""
     n_errors = 0
+    n_recover = 0
 
     try:
         while True:
             obs = _observe(arms, perception, capture_retries, counter)
             if not obs.valid:
-                termination, notes = "error", f"perception invalid after {capture_retries + 1} captures: {obs.notes}"
-                break
+                # Recapturing a static scene gives the same answer, so change the
+                # scene: lift the top strand aside (mask + depth only), then look again.
+                move = None
+                if n_recover < max_recoveries and n_moves < max_moves:
+                    frame = counter[-1]
+                    rough = getattr(perception, "rough_rope_points", None)
+                    move = recovery_move(rough(frame) if rough else None, config, attempt=n_recover)
+                if move is None:
+                    termination, notes = "error", f"perception invalid after {capture_retries + 1} captures: {obs.notes}"
+                    break
+                result = execute_move(arms, move, config.control, step_callback)
+                history.append(result)
+                if on_move is not None:
+                    on_move(move_index, obs, result, arms)
+                move_index += 1
+                n_recover += 1
+                if result.status != MoveStatus.UNREACHABLE:
+                    n_moves += 1
+                if result.status == MoveStatus.ERROR and not arms.healthy():
+                    termination, notes = "error", result.notes
+                    break
+                continue
+            n_recover = 0
             if is_done(obs):
                 termination = "done"
                 break
