@@ -55,6 +55,8 @@ class PlannerParams:
     crossing_clearance_diam: float = 1.5  # grasp >= this many rope diameters from any crossing
     strand_clearance_diam: float = 1.2  # grasp >= this many diameters from any other strand
     strand_window: float = 0.03  # m of own rope (each side) ignored by the strand clearance test
+    allow_top_strand: bool = True  # accept grasps next to lower strands (gripper takes the top one)
+    top_margin_diam: float = 0.5  # ... if this strand is higher than all near strands by this
     anchor_offsets: tuple = (0.03, 0.045)  # m along the anchor strand
     anchor_slack_factor: float = 0.85  # rope between grippers may straighten to this fraction of its arc
     anchor_slack_margin: float = 0.01  # m
@@ -150,19 +152,36 @@ def knot_centroid(d: Diagram) -> np.ndarray:
 
 
 def grasp_clear(d: Diagram, s: float, rope_diameter: float, p: PlannerParams) -> bool:
-    """Grasp point far enough from every crossing and from every other strand (in xy)."""
+    """Can a gripper pick exactly this strand at arc length s?
+
+    Strict rule (``p.allow_top_strand`` False): the point is >= crossing_clearance
+    diameters from every crossing and >= strand_clearance diameters from every
+    other strand. Relaxed rule (default): other strands may lie closer, as long
+    as this strand is clearly ON TOP of all of them (z higher by
+    ``top_margin_diam`` diameters), because a gripper closing from above takes the
+    top strand. This is what makes grasps possible in compact (settled) knots.
+    """
     if s <= 0.0 or s >= d.length:
         return False
-    xy = d.point_at(s)[:2]
-    for c in d.crossings:
-        if np.linalg.norm(c.point - xy) < p.crossing_clearance_diam * rope_diameter:
-            return False
+    pt = d.point_at(s)
+    xy = pt[:2]
     far = np.abs(d.arc_length - s) > p.strand_window
-    if np.any(far):
-        dist = np.linalg.norm(d.centerline[far, :2] - xy, axis=1)
-        if float(dist.min()) < p.strand_clearance_diam * rope_diameter:
-            return False
-    return True
+    if not p.allow_top_strand:
+        for c in d.crossings:
+            if np.linalg.norm(c.point - xy) < p.crossing_clearance_diam * rope_diameter:
+                return False
+        if np.any(far):
+            dist = np.linalg.norm(d.centerline[far, :2] - xy, axis=1)
+            if float(dist.min()) < p.strand_clearance_diam * rope_diameter:
+                return False
+        return True
+    if not np.any(far):
+        return True
+    dist = np.linalg.norm(d.centerline[far, :2] - xy, axis=1)
+    near = dist < p.strand_clearance_diam * rope_diameter
+    if not np.any(near):
+        return True
+    return bool(pt[2] - d.centerline[far][near, 2].max() >= p.top_margin_diam * rope_diameter)
 
 
 def in_table(ws: WorkspaceConfig, xy: np.ndarray, margin: float = 0.0) -> bool:
