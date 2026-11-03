@@ -85,7 +85,27 @@ Commit `2f9e44b`, run `runs/test_clump_main`, max 20 moves.
 
 ### 2a. Clump method, limits 2 / 10 / 20 N
 
-*Pending: this run is in progress (`runs/test_clump_limits`, 40 held-out knots, commit `2f9e44b`).*
+The first 40 held-out knots (seeds 100000–100039), camera, commit `2f9e44b`, run
+`runs/test_clump_limits`. The 5 N row is the same 40 seeds taken from §1.
+
+| Strand-pull force limit | Untied (strict) | Robot confirmed | Robot said untied while knotted | Strand pulls stopped at limit | Max strand-pull tension | Pulls that tightened the knot |
+|---|---|---|---|---|---|---|
+| 2 N | 39/40 (97.5%) | 38 | 0 | 0 / 417 | 2.1 N | 113 / 417 |
+| 5 N | 39/40 | 38 | 0 | 0 | 2.1 N | 113 |
+| 10 N | 39/40 (97.5%) | 38 | 0 | 0 / 417 | 2.1 N | 113 / 417 |
+| 20 N | 39/40 (97.5%) | 38 | 0 | 0 / 417 | 2.1 N | 113 / 417 |
+
+- **All four limits produced identical episodes.** No strand pull ever reached even 2 N, so the
+  limit never acted.
+- **The end-pull confirmation test** has its own fixed limit (`ClumpParams.end_test_force_limit`,
+  3 N), which this sweep did not change. One end-pull test per condition stopped there, at a peak
+  of 3.7 N.
+- **The failure** (seed 100007) is the same as in §1. It is physically untied by the pull-apart
+  check.
+- **Conclusion for the simulator:** in the clump method, a strand pull on a loose knot moves rope
+  at well under 2 N. Whether a given limit improves untying or tightens the knot cannot be
+  answered here. In this simulator the knot never builds the tension that a limit acts on (§2b).
+  It has to be measured on the real rope.
 
 ### 2b. What the simulator can and cannot say about force feedback
 
