@@ -63,6 +63,8 @@ def make_config(spec: TrialSpec) -> Config:
         cfg.control.max_moves = spec.max_moves
     for key, value in spec.overrides.items():
         section, name = key.split(".")
+        if section == "knot":  # generator parameters, handled in run_trial
+            continue
         sub = getattr(cfg, section)
         if not hasattr(sub, name):
             raise KeyError(key)
@@ -110,7 +112,11 @@ def run_trial(spec: TrialSpec) -> dict:
     cfg = make_config(spec)
     rec: dict = {"spec": dataclasses.asdict(spec)}
     try:
-        gk = generate_overhand(spec.seed, cfg.rope, cfg.workspace)
+        from knotbot.knots.generator import KnotParams
+
+        knot_kw = {k.split(".")[1]: v for k, v in spec.overrides.items() if k.startswith("knot.")}
+        params = KnotParams(**knot_kw) if knot_kw else None
+        gk = generate_overhand(spec.seed, cfg.rope, cfg.workspace, params=params)
         arms = SimArmPair(cfg, gk.centerline, seed=spec.seed)
         start = _gt(arms)
         rec["start"] = start
@@ -184,6 +190,7 @@ def run_trial(spec: TrialSpec) -> dict:
             final=final,
             perceived_done=bool(ep.success),
             termination=ep.termination,
+            episode_notes=str(ep.notes),
             n_moves=int(ep.n_moves),
             n_results=len(ep.results),
             moves=moves,
