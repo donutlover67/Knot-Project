@@ -1,4 +1,10 @@
-# Running knotbot on the real machine
+# Integrating the real tight-knot machine
+
+Target: a compact tightened overhand knot in one cord. Begin with the
+[two-tweezer demonstration](filming-checklist.md). This guide describes future
+hardware integration, not an already validated physical rig. All example force
+settings below are uncalibrated configuration examples, not approved values for
+the actual cord or equipment.
 
 This guide takes you from parts on a table to the 20-trial test. The untying
 method, safety layer, calibration math and logging are already written and
@@ -126,22 +132,24 @@ Set `grasp.position_tolerance` to your arms' repeatability, and
 python -m knotbot.run_robot --rig rig.json --drivers mydrivers:make_drivers --trials 20 --log-dir trials_5N
 ```
 
-Before each trial the operator lays out a loose overhand knot and presses
-Enter. After each trial the operator pulls the ends apart by hand and types
+Before each trial the operator prepares the same compact tightened overhand knot
+and records the cord dimensions, preparation method, and initial image, then presses
+Enter. The knot must remain compact after release; do not substitute a loose loop. After each trial the operator pulls the ends apart by hand and types
 y or n. Output:
 - `trials_5N/trials.csv`: one row per trial, with the robot's verdict and the
   operator's verdict.
 - One folder per episode with every camera frame and `episode.json`. That file
   holds every pull, its force trace and its outcome.
 
-To compare force feedback, repeat with `--force-limit 2`, `10` and `20`. To run
+Only after physical characterization and an approved rig-specific operating range,
+comparison runs can use different configured limits. The historical CLI examples use `--force-limit 2`, `10` and `20`. To run
 without force feedback, add
 `--no-force-feedback --allow-no-force-feedback`.
 
 ## 7. What the robot does (the clump method)
 
-See `docs/design.md` §9. In short:
-1. The robot pulls a strand on top of the knot, outward.
+See [current design](design.md). The anchored clump method:
+1. One gripper anchors the knot while the other pulls a selected strand outward.
 2. If the strand doesn't budge before the force limit, it switches to a
    different strand.
 3. When the camera sees at most two simple crossings, it grabs both ends and
@@ -154,15 +162,16 @@ See `docs/design.md` §9. In short:
 Simulation numbers are in `docs/results.md`.
 - The thresholds were tuned in simulation, and every physical number is
   uncalibrated. Measure these on the real rig first:
-  - the tension at which a real loose knot "doesn't budge";
+  - the tension at which the target real tight knot "doesn't budge";
   - the real gripper's capture radius;
   - the size of a crossing spot as the real camera sees it
     (`ClumpParams.single_crossing_max_area`).
-- In simulation a cinching knot crushes into itself rather than building
-  tension, so the force limit was rarely the thing that stopped a pull. On the
-  real rope it will be. Expect the force-limit setting to matter more on
-  hardware than in simulation.
+- The earlier MuJoCo rope could pass through itself when cinched; that evidence
+  is archived under `historical/`. The default PBD model addresses selected contact
+  failures, but its force response and material parameters still need calibration
+  against the real cord. Neither simulator establishes hardware performance.
 - If a rope end lies against another strand, the camera does not see it as an
   end. The robot then cannot run the end-pull confirmation and keeps pulling
   until it runs out of moves, even when the rope is already untied. The
   operator's verdict in `trials.csv` is the ground truth.
+

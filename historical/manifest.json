@@ -1,0 +1,374 @@
+{
+  "schema_version": 1,
+  "source_commit": "1ce0cb2e76ff48c8ab39db4866049891284d458b",
+  "active_scope": "PBD tight-overhand development toward two-gripper physical hardware; no physical validation claimed",
+  "historical_default_evaluation": false,
+  "active_runs": [
+    "dev_strat_anchorclose",
+    "dev_strat_feed",
+    "dev_strat_feed40",
+    "dev_strat_liftshort",
+    "dev_strat_nofeed40",
+    "dev_strat_perp",
+    "dev_strat_perp_close",
+    "dev_tight_clump_v1",
+    "dev_tight_clump_v2",
+    "dev_tight_clump_v3"
+  ],
+  "historical_runs": [
+    "dev_anchored",
+    "dev_camera_perc2",
+    "dev_camera_perc_base300",
+    "dev_camera_recover",
+    "dev_camera_v1",
+    "dev_cc_v0",
+    "dev_cc_v1",
+    "dev_cc_v2",
+    "dev_cc_v3",
+    "dev_cc_v3b",
+    "dev_cc_v4",
+    "dev_oracle_v1",
+    "dev_stress_mu15",
+    "dev_tight",
+    "discarded_test_clump_main_a72ea61",
+    "discarded_test_clump_main_mixed_versions",
+    "test_camera_limits",
+    "test_camera_main",
+    "test_clump_limits",
+    "test_clump_main",
+    "test_oracle_anchored",
+    "test_oracle_main"
+  ],
+  "relocations": [
+    {
+      "original": "data/README.md",
+      "archived": "historical/original-data-index.md",
+      "blob_sha": "3f6e055300646fb4f82ed694d18c5405412011c6",
+      "reason": "Original documentation preserved verbatim for provenance; superseded by current-scope documentation at the original path."
+    },
+    {
+      "original": "data/trials/dev_anchored/meta.json",
+      "archived": "historical/loose-knot-mujoco/data/trials/dev_anchored/meta.json",
+      "blob_sha": "ef46e15ff5367907ec846857a4953c92bdfe694d",
+      "reason": "Earlier MuJoCo experiment, including loose/tighter generated shapes; not current PBD tight-knot or hardware evidence."
+    },
+    {
+      "original": "data/trials/dev_anchored/trials.jsonl.gz",
+      "archived": "historical/loose-knot-mujoco/data/trials/dev_anchored/trials.jsonl.gz",
+      "blob_sha": "0047a1ce937f8e85c3c80d0f69fa8e9929f5192a",
+      "reason": "Earlier MuJoCo experiment, including loose/tighter generated shapes; not current PBD tight-knot or hardware evidence."
+    },
+    {
+      "original": "data/trials/dev_camera_perc2/meta.json",
+      "archived": "historical/loose-knot-mujoco/data/trials/dev_camera_perc2/meta.json",
+      "blob_sha": "eb54a292d8867bf7d16732b68d7c70ccf6921bba",
+      "reason": "Earlier MuJoCo experiment, including loose/tighter generated shapes; not current PBD tight-knot or hardware evidence."
+    },
+    {
+      "original": "data/trials/dev_camera_perc2/trials.jsonl.gz",
+      "archived": "historical/loose-knot-mujoco/data/trials/dev_camera_perc2/trials.jsonl.gz",
+      "blob_sha": "4d0150e7f461acf2db7dfd30ad911a85093d79cc",
+      "reason": "Earlier MuJoCo experiment, including loose/tighter generated shapes; not current PBD tight-knot or hardware evidence."
+    },
+    {
+      "original": "data/trials/dev_camera_perc_base300/meta.json",
+      "archived": "historical/loose-knot-mujoco/data/trials/dev_camera_perc_base300/meta.json",
+      "blob_sha": "e0b55d184cea6363c9e7d0701848793b1b563d0b",
+      "reason": "Earlier MuJoCo experiment, including loose/tighter generated shapes; not current PBD tight-knot or hardware evidence."
+    },
+    {
+      "original": "data/trials/dev_camera_perc_base300/trials.jsonl.gz",
+      "archived": "historical/loose-knot-mujoco/data/trials/dev_camera_perc_base300/trials.jsonl.gz",
+      "blob_sha": "c239e5f1bd3f7d286476dac5d5b956e6e0f2fa94",
+      "reason": "Earlier MuJoCo experiment, including loose/tighter generated shapes; not current PBD tight-knot or hardware evidence."
+    },
+    {
+      "original": "data/trials/dev_camera_recover/meta.json",
+      "archived": "historical/loose-knot-mujoco/data/trials/dev_camera_recover/meta.json",
+      "blob_sha": "ba9a6fe89b434292b00810dac498478c0ace0041",
+      "reason": "Earlier MuJoCo experiment, including loose/tighter generated shapes; not current PBD tight-knot or hardware evidence."
+    },
+    {
+      "original": "data/trials/dev_camera_recover/trials.jsonl.gz",
+      "archived": "historical/loose-knot-mujoco/data/trials/dev_camera_recover/trials.jsonl.gz",
+      "blob_sha": "f05b7da7f6734d8cd94fa0b6e4b36ea6c6060c67",
+      "reason": "Earlier MuJoCo experiment, including loose/tighter generated shapes; not current PBD tight-knot or hardware evidence."
+    },
+    {
+      "original": "data/trials/dev_camera_v1/meta.json",
+      "archived": "historical/loose-knot-mujoco/data/trials/dev_camera_v1/meta.json",
+      "blob_sha": "94cb246b149910ab153e8e0f96660f90cc28006f",
+      "reason": "Earlier MuJoCo experiment, including loose/tighter generated shapes; not current PBD tight-knot or hardware evidence."
+    },
+    {
+      "original": "data/trials/dev_camera_v1/trials.jsonl.gz",
+      "archived": "historical/loose-knot-mujoco/data/trials/dev_camera_v1/trials.jsonl.gz",
+      "blob_sha": "61c188029b2f0084c894f42b639ef817e45f5790",
+      "reason": "Earlier MuJoCo experiment, including loose/tighter generated shapes; not current PBD tight-knot or hardware evidence."
+    },
+    {
+      "original": "data/trials/dev_cc_v0/meta.json",
+      "archived": "historical/loose-knot-mujoco/data/trials/dev_cc_v0/meta.json",
+      "blob_sha": "9efe1c6706cdf3ed8355d9702821c4771a92ddc5",
+      "reason": "Earlier MuJoCo experiment, including loose/tighter generated shapes; not current PBD tight-knot or hardware evidence."
+    },
+    {
+      "original": "data/trials/dev_cc_v0/trials.jsonl.gz",
+      "archived": "historical/loose-knot-mujoco/data/trials/dev_cc_v0/trials.jsonl.gz",
+      "blob_sha": "7fd171cf8e1b8df5fad8ecc398523b53204a1195",
+      "reason": "Earlier MuJoCo experiment, including loose/tighter generated shapes; not current PBD tight-knot or hardware evidence."
+    },
+    {
+      "original": "data/trials/dev_cc_v1/meta.json",
+      "archived": "historical/loose-knot-mujoco/data/trials/dev_cc_v1/meta.json",
+      "blob_sha": "55bb0c7b8fb24d8b39fa18e8819aaf7ec6185262",
+      "reason": "Earlier MuJoCo experiment, including loose/tighter generated shapes; not current PBD tight-knot or hardware evidence."
+    },
+    {
+      "original": "data/trials/dev_cc_v1/trials.jsonl.gz",
+      "archived": "historical/loose-knot-mujoco/data/trials/dev_cc_v1/trials.jsonl.gz",
+      "blob_sha": "c1248ef09a3952a26c20b25c9ec845c5edc428e9",
+      "reason": "Earlier MuJoCo experiment, including loose/tighter generated shapes; not current PBD tight-knot or hardware evidence."
+    },
+    {
+      "original": "data/trials/dev_cc_v2/meta.json",
+      "archived": "historical/loose-knot-mujoco/data/trials/dev_cc_v2/meta.json",
+      "blob_sha": "5b351b5b9a1414e314e7954506b44f0a84a75f51",
+      "reason": "Earlier MuJoCo experiment, including loose/tighter generated shapes; not current PBD tight-knot or hardware evidence."
+    },
+    {
+      "original": "data/trials/dev_cc_v2/trials.jsonl.gz",
+      "archived": "historical/loose-knot-mujoco/data/trials/dev_cc_v2/trials.jsonl.gz",
+      "blob_sha": "06a2bdb8674064309e3cbb3029123f0acd808c8c",
+      "reason": "Earlier MuJoCo experiment, including loose/tighter generated shapes; not current PBD tight-knot or hardware evidence."
+    },
+    {
+      "original": "data/trials/dev_cc_v3/meta.json",
+      "archived": "historical/loose-knot-mujoco/data/trials/dev_cc_v3/meta.json",
+      "blob_sha": "0a1ca0421ed8832d443e2811f01d291533020956",
+      "reason": "Earlier MuJoCo experiment, including loose/tighter generated shapes; not current PBD tight-knot or hardware evidence."
+    },
+    {
+      "original": "data/trials/dev_cc_v3/trials.jsonl.gz",
+      "archived": "historical/loose-knot-mujoco/data/trials/dev_cc_v3/trials.jsonl.gz",
+      "blob_sha": "b215fb0bbef0e1ba7a7b8008c1dae7d21c3209c2",
+      "reason": "Earlier MuJoCo experiment, including loose/tighter generated shapes; not current PBD tight-knot or hardware evidence."
+    },
+    {
+      "original": "data/trials/dev_cc_v3b/meta.json",
+      "archived": "historical/loose-knot-mujoco/data/trials/dev_cc_v3b/meta.json",
+      "blob_sha": "d798aa7a32eb0c290857c6e49bbc0a31ecf32e0d",
+      "reason": "Earlier MuJoCo experiment, including loose/tighter generated shapes; not current PBD tight-knot or hardware evidence."
+    },
+    {
+      "original": "data/trials/dev_cc_v3b/trials.jsonl.gz",
+      "archived": "historical/loose-knot-mujoco/data/trials/dev_cc_v3b/trials.jsonl.gz",
+      "blob_sha": "d32e92bc96d6a372c0662f9911baf81a359dd140",
+      "reason": "Earlier MuJoCo experiment, including loose/tighter generated shapes; not current PBD tight-knot or hardware evidence."
+    },
+    {
+      "original": "data/trials/dev_cc_v4/meta.json",
+      "archived": "historical/loose-knot-mujoco/data/trials/dev_cc_v4/meta.json",
+      "blob_sha": "cf198e070e1a8344df4a6761d20efcaec25aab3d",
+      "reason": "Earlier MuJoCo experiment, including loose/tighter generated shapes; not current PBD tight-knot or hardware evidence."
+    },
+    {
+      "original": "data/trials/dev_cc_v4/trials.jsonl.gz",
+      "archived": "historical/loose-knot-mujoco/data/trials/dev_cc_v4/trials.jsonl.gz",
+      "blob_sha": "20ea9957ea3f193ce1091a2f42cd64b3946d57d9",
+      "reason": "Earlier MuJoCo experiment, including loose/tighter generated shapes; not current PBD tight-knot or hardware evidence."
+    },
+    {
+      "original": "data/trials/dev_oracle_v1/meta.json",
+      "archived": "historical/loose-knot-mujoco/data/trials/dev_oracle_v1/meta.json",
+      "blob_sha": "2fc061ec601f03247a02852645112d8ff3334fe4",
+      "reason": "Earlier MuJoCo experiment, including loose/tighter generated shapes; not current PBD tight-knot or hardware evidence."
+    },
+    {
+      "original": "data/trials/dev_oracle_v1/trials.jsonl.gz",
+      "archived": "historical/loose-knot-mujoco/data/trials/dev_oracle_v1/trials.jsonl.gz",
+      "blob_sha": "b19b3c33107b4fe947a822148c6ed717094af4c3",
+      "reason": "Earlier MuJoCo experiment, including loose/tighter generated shapes; not current PBD tight-knot or hardware evidence."
+    },
+    {
+      "original": "data/trials/dev_stress_mu15/meta.json",
+      "archived": "historical/loose-knot-mujoco/data/trials/dev_stress_mu15/meta.json",
+      "blob_sha": "faf6dbfaff0f8a4454d1205cdafe61589a73bdb6",
+      "reason": "Earlier MuJoCo experiment, including loose/tighter generated shapes; not current PBD tight-knot or hardware evidence."
+    },
+    {
+      "original": "data/trials/dev_stress_mu15/trials.jsonl.gz",
+      "archived": "historical/loose-knot-mujoco/data/trials/dev_stress_mu15/trials.jsonl.gz",
+      "blob_sha": "80081e364ff2fb5f51a92085b6310a5a3caabbce",
+      "reason": "Earlier MuJoCo experiment, including loose/tighter generated shapes; not current PBD tight-knot or hardware evidence."
+    },
+    {
+      "original": "data/trials/dev_tight/meta.json",
+      "archived": "historical/loose-knot-mujoco/data/trials/dev_tight/meta.json",
+      "blob_sha": "e239a94f963a05266a569db40ad65c1af7f2c224",
+      "reason": "Earlier MuJoCo experiment, including loose/tighter generated shapes; not current PBD tight-knot or hardware evidence."
+    },
+    {
+      "original": "data/trials/dev_tight/trials.jsonl.gz",
+      "archived": "historical/loose-knot-mujoco/data/trials/dev_tight/trials.jsonl.gz",
+      "blob_sha": "3183960a202db30d434017d2008a69c40cd558fa",
+      "reason": "Earlier MuJoCo experiment, including loose/tighter generated shapes; not current PBD tight-knot or hardware evidence."
+    },
+    {
+      "original": "data/trials/discarded_test_clump_main_a72ea61/meta.json",
+      "archived": "historical/loose-knot-mujoco/data/trials/discarded_test_clump_main_a72ea61/meta.json",
+      "blob_sha": "e83cf54f87cb2f84043bf4f504810915ba1c0f31",
+      "reason": "Earlier MuJoCo experiment, including loose/tighter generated shapes; not current PBD tight-knot or hardware evidence."
+    },
+    {
+      "original": "data/trials/discarded_test_clump_main_a72ea61/trials.jsonl.gz",
+      "archived": "historical/loose-knot-mujoco/data/trials/discarded_test_clump_main_a72ea61/trials.jsonl.gz",
+      "blob_sha": "8964fdae19688efdf2d9fd913fef9baf556b66aa",
+      "reason": "Earlier MuJoCo experiment, including loose/tighter generated shapes; not current PBD tight-knot or hardware evidence."
+    },
+    {
+      "original": "data/trials/discarded_test_clump_main_mixed_versions/meta.json",
+      "archived": "historical/loose-knot-mujoco/data/trials/discarded_test_clump_main_mixed_versions/meta.json",
+      "blob_sha": "f4cd17f81a3ed0807ced8f499c2896017a7bea9f",
+      "reason": "Earlier MuJoCo experiment, including loose/tighter generated shapes; not current PBD tight-knot or hardware evidence."
+    },
+    {
+      "original": "data/trials/discarded_test_clump_main_mixed_versions/trials.jsonl.gz",
+      "archived": "historical/loose-knot-mujoco/data/trials/discarded_test_clump_main_mixed_versions/trials.jsonl.gz",
+      "blob_sha": "8e1f95aa561dda4cd2e2978b451dc1a08a3650d5",
+      "reason": "Earlier MuJoCo experiment, including loose/tighter generated shapes; not current PBD tight-knot or hardware evidence."
+    },
+    {
+      "original": "data/trials/test_camera_limits/meta.json",
+      "archived": "historical/loose-knot-mujoco/data/trials/test_camera_limits/meta.json",
+      "blob_sha": "2864881e3d9ac0691d009fa09e3e6d163a63d1d3",
+      "reason": "Earlier MuJoCo experiment, including loose/tighter generated shapes; not current PBD tight-knot or hardware evidence."
+    },
+    {
+      "original": "data/trials/test_camera_limits/trials.jsonl.gz",
+      "archived": "historical/loose-knot-mujoco/data/trials/test_camera_limits/trials.jsonl.gz",
+      "blob_sha": "1d914972583ee5191b3b17ef8099f5b8161bb57a",
+      "reason": "Earlier MuJoCo experiment, including loose/tighter generated shapes; not current PBD tight-knot or hardware evidence."
+    },
+    {
+      "original": "data/trials/test_camera_main/meta.json",
+      "archived": "historical/loose-knot-mujoco/data/trials/test_camera_main/meta.json",
+      "blob_sha": "cbddc69417bfebb42f14e2e3a36eca367bd45ea3",
+      "reason": "Earlier MuJoCo experiment, including loose/tighter generated shapes; not current PBD tight-knot or hardware evidence."
+    },
+    {
+      "original": "data/trials/test_camera_main/trials.jsonl.gz",
+      "archived": "historical/loose-knot-mujoco/data/trials/test_camera_main/trials.jsonl.gz",
+      "blob_sha": "d088b4bbda2fdf28b4ef05242b9e85bcafe7cd3b",
+      "reason": "Earlier MuJoCo experiment, including loose/tighter generated shapes; not current PBD tight-knot or hardware evidence."
+    },
+    {
+      "original": "data/trials/test_clump_limits/meta.json",
+      "archived": "historical/loose-knot-mujoco/data/trials/test_clump_limits/meta.json",
+      "blob_sha": "6b2cf6884913eb12a4c3898c65840d92f52c0c49",
+      "reason": "Earlier MuJoCo experiment, including loose/tighter generated shapes; not current PBD tight-knot or hardware evidence."
+    },
+    {
+      "original": "data/trials/test_clump_limits/trials.jsonl.gz",
+      "archived": "historical/loose-knot-mujoco/data/trials/test_clump_limits/trials.jsonl.gz",
+      "blob_sha": "b103f319b0caceeca73bde5a4708b92d0a9eb7ad",
+      "reason": "Earlier MuJoCo experiment, including loose/tighter generated shapes; not current PBD tight-knot or hardware evidence."
+    },
+    {
+      "original": "data/trials/test_clump_main/meta.json",
+      "archived": "historical/loose-knot-mujoco/data/trials/test_clump_main/meta.json",
+      "blob_sha": "4dc424317b041766bbefabe6a3e9c28668b9caf9",
+      "reason": "Earlier MuJoCo experiment, including loose/tighter generated shapes; not current PBD tight-knot or hardware evidence."
+    },
+    {
+      "original": "data/trials/test_clump_main/trials.jsonl.gz",
+      "archived": "historical/loose-knot-mujoco/data/trials/test_clump_main/trials.jsonl.gz",
+      "blob_sha": "1d1e6ebb42f401e7010a27011bb438a24fdfb55d",
+      "reason": "Earlier MuJoCo experiment, including loose/tighter generated shapes; not current PBD tight-knot or hardware evidence."
+    },
+    {
+      "original": "data/trials/test_oracle_anchored/meta.json",
+      "archived": "historical/loose-knot-mujoco/data/trials/test_oracle_anchored/meta.json",
+      "blob_sha": "ecd66b80a2ee9758b4657afc4cec84afc182c5c3",
+      "reason": "Earlier MuJoCo experiment, including loose/tighter generated shapes; not current PBD tight-knot or hardware evidence."
+    },
+    {
+      "original": "data/trials/test_oracle_anchored/trials.jsonl.gz",
+      "archived": "historical/loose-knot-mujoco/data/trials/test_oracle_anchored/trials.jsonl.gz",
+      "blob_sha": "ec955af99fb37995f3c96b30e3c3185d664fd436",
+      "reason": "Earlier MuJoCo experiment, including loose/tighter generated shapes; not current PBD tight-knot or hardware evidence."
+    },
+    {
+      "original": "data/trials/test_oracle_main/meta.json",
+      "archived": "historical/loose-knot-mujoco/data/trials/test_oracle_main/meta.json",
+      "blob_sha": "886113b5637fda24d48631c237d6559e0a240f80",
+      "reason": "Earlier MuJoCo experiment, including loose/tighter generated shapes; not current PBD tight-knot or hardware evidence."
+    },
+    {
+      "original": "data/trials/test_oracle_main/trials.jsonl.gz",
+      "archived": "historical/loose-knot-mujoco/data/trials/test_oracle_main/trials.jsonl.gz",
+      "blob_sha": "c2356c4a51ced46fe3310621d4383b7db0a8e22e",
+      "reason": "Earlier MuJoCo experiment, including loose/tighter generated shapes; not current PBD tight-knot or hardware evidence."
+    },
+    {
+      "original": "docs/design.md",
+      "archived": "historical/design-evolution.md",
+      "blob_sha": "b702a8b288a18576a7a59a8b884131269510f050",
+      "reason": "Original documentation preserved verbatim for provenance; superseded by current-scope documentation at the original path."
+    },
+    {
+      "original": "docs/images/README.md",
+      "archived": "historical/original-image-index.md",
+      "blob_sha": "b7b74906e4e3f7fca3ae96621d0c9a1d38e1c9e5",
+      "reason": "Original documentation preserved verbatim for provenance; superseded by current-scope documentation at the original path."
+    },
+    {
+      "original": "docs/images/camera_failure_stacked_strands.png",
+      "archived": "historical/loose-knot-mujoco/docs/images/camera_failure_stacked_strands.png",
+      "blob_sha": "78d0fd6d6eaaf3fbe2b07df5c800f25fba8da033",
+      "reason": "Historical demonstration or diagnostic illustration. Not evidence of current hardware performance; provenance is limited to the existing image index."
+    },
+    {
+      "original": "docs/images/example_trial_loose_knot.png",
+      "archived": "historical/loose-knot-mujoco/docs/images/example_trial_loose_knot.png",
+      "blob_sha": "20734bd18b365fd1ecebc7e9a4d3e69a644a5f0f",
+      "reason": "Historical demonstration or diagnostic illustration. Not evidence of current hardware performance; provenance is limited to the existing image index."
+    },
+    {
+      "original": "docs/images/hidden_rope_end.png",
+      "archived": "historical/loose-knot-mujoco/docs/images/hidden_rope_end.png",
+      "blob_sha": "9d8ee31130ac6b4180c0c579d7d7e692abe75d51",
+      "reason": "Historical demonstration or diagnostic illustration. Not evidence of current hardware performance; provenance is limited to the existing image index."
+    },
+    {
+      "original": "docs/images/loose_knots_mujoco.png",
+      "archived": "historical/loose-knot-mujoco/docs/images/loose_knots_mujoco.png",
+      "blob_sha": "f8877fbe7ab98d218ec368937752f72ffb3f9629",
+      "reason": "Historical demonstration or diagnostic illustration. Not evidence of current hardware performance; provenance is limited to the existing image index."
+    },
+    {
+      "original": "docs/images/mujoco_flex_rope_stretch.png",
+      "archived": "historical/loose-knot-mujoco/docs/images/mujoco_flex_rope_stretch.png",
+      "blob_sha": "7f1f9879ec6626dcec0d4562df48bf1525df122f",
+      "reason": "Historical demonstration or diagnostic illustration. Not evidence of current hardware performance; provenance is limited to the existing image index."
+    },
+    {
+      "original": "docs/images/mujoco_tight_knot_passthrough.png",
+      "archived": "historical/loose-knot-mujoco/docs/images/mujoco_tight_knot_passthrough.png",
+      "blob_sha": "f608c39baa92091d93f0d07cb69ec68bc72f7412",
+      "reason": "Historical demonstration or diagnostic illustration. Not evidence of current hardware performance; provenance is limited to the existing image index."
+    },
+    {
+      "original": "docs/project-brief.md",
+      "archived": "historical/loose-knot-mujoco/docs/project-brief.md",
+      "blob_sha": "89e2bc761bbb33e6ad5821c8e6d5a2e8bad58f5a",
+      "reason": "Original documentation preserved verbatim for provenance; superseded by current-scope documentation at the original path."
+    },
+    {
+      "original": "docs/results.md",
+      "archived": "historical/loose-knot-mujoco/docs/results.md",
+      "blob_sha": "cfd67764e98ba04e24fc74114be9157faeab740d",
+      "reason": "Original documentation preserved verbatim for provenance; superseded by current-scope documentation at the original path."
+    }
+  ]
+}

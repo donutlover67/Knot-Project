@@ -5,6 +5,7 @@ description = "Simulation test bench for a two-arm, camera + force guided rope-u
 requires-python = ">=3.10"
 dependencies = [
   "numpy>=1.26",
+  "numba",
   "scipy>=1.11",
   "mujoco>=3.2",
   "scikit-image>=0.22",
@@ -25,3 +26,4 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 include = ["knotbot*"]
+
