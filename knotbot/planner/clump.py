@@ -24,7 +24,10 @@ Loop (`run_clump_episode`)
 
 After a failed end-pull test (which may have tightened the knot a little), at
 least `pulls_between_tests` strand pulls happen before the next test, and at
-most `max_failed_end_tests` failed tests are allowed per episode.
+most `max_failed_end_tests` ordinary failed tests are allowed per episode. A
+separate bounded reserve (`max_clear_end_rechecks`, default one) can confirm later
+progress when the camera sees zero crossing spots and both ends. The same force,
+motion-budget, and post-pull camera checks still apply.
 
 Without force feedback the same loop runs, but pulls are open loop to their
 full distance and the end-pull test has no tension limit (a knot then shows up
@@ -63,7 +66,8 @@ class ClumpParams:
     end_test_force_limit: float = 3.0  # N, lower than strand pulls: a failed test must not cinch hard
     end_test_speed: float = 0.025  # m/s, slower than strand pulls: less force overshoot when a knot cinches
     pulls_between_tests: int = 2  # strand pulls required after a failed end-pull test
-    max_failed_end_tests: int = 3  # per episode
+    max_failed_end_tests: int = 3  # ordinary attempts per episode
+    max_clear_end_rechecks: int = 1  # reserved attempts after the failure cap, only with zero spots + two ends
     max_consecutive_errors: int = 3  # ERROR results in a row end the episode
     feed_r: float = 0.03  # m, loosening move: hold the rope this far from the knot center ...
     feed_push: float = 0.02  # m, ... and push it this far into the knot
@@ -400,6 +404,7 @@ def run_clump_episode(arms, perception, planner: ClumpPlanner, config: Config,
     idle = 0  # consecutive looks without touching the rope
     errors = 0  # consecutive ERROR outcomes
     failed_tests = 0
+    clear_end_rechecks = 0
     pulls_since_test = p.pulls_between_tests  # allow a test right away
     move_index = 0
     feeds = 0
@@ -446,7 +451,13 @@ def run_clump_episode(arms, perception, planner: ClumpPlanner, config: Config,
             continue
         planner.ingest(out.results)  # blocks must be current for every kind of move below
 
-        if (planner.wants_end_test(view) and failed_tests < p.max_failed_end_tests
+        # Earlier tests can consume the budget while the knot is still tied.
+        # Keep a bounded opportunity to confirm later progress using camera evidence
+        # only; a clear view never substitutes for the physical test below.
+        clear_recheck = (failed_tests >= p.max_failed_end_tests
+                         and clear_end_rechecks < p.max_clear_end_rechecks
+                         and view.n_crossings == 0 and len(view.ends) == 2)
+        if (planner.wants_end_test(view) and (failed_tests < p.max_failed_end_tests or clear_recheck)
                 and pulls_since_test >= p.pulls_between_tests):
             try:
                 test = end_pull_test(arms, view.ends, config.control, config.rope.length, config.rope.radius,
@@ -458,6 +469,8 @@ def run_clump_episode(arms, perception, planner: ClumpPlanner, config: Config,
                     on_end_test(len(out.end_tests), partial, arms)
                 raise
             touched = test.status not in ("unreachable", "unsafe")
+            if clear_recheck and touched and test.status != "grasp_failed":
+                clear_end_rechecks += 1
             if test.untied:
                 after = clump_view(perception, arms.capture())
                 if not (after.valid and after.n_crossings == 0):
@@ -473,7 +486,10 @@ def run_clump_episode(arms, perception, planner: ClumpPlanner, config: Config,
                 return out
             if touched:
                 out.n_moves += 1
-                failed_tests += 1
+                # A missed grasp never tested whether a knot resists separation.
+                # It still consumes a move and the retry spacing below, but not
+                # the limited budget of potentially tightening physical tests.
+                failed_tests += int(test.status != "grasp_failed")
                 pulls_since_test = 0
                 errors = errors + 1 if test.status == "error" else 0
                 continue
@@ -520,3 +536,4 @@ def run_clump_episode(arms, perception, planner: ClumpPlanner, config: Config,
         if idle > 2:
             out.termination, out.notes = "no_candidates", "no reachable, unblocked strand to pull"
             return out
+

@@ -1,6 +1,7 @@
 # Active trial data: PBD tight-knot development
 
-Only `dev_tight_clump_*` and `dev_strat_*` archives remain in `data/trials/`.
+`data/trials/` contains `dev_tight_clump_*`, `dev_strat_*`, and
+`dev_completion_recheck_*` tight-knot development archives.
 These use tight knots in the PBD simulator. They are development/tuning runs,
 not held-out validation, training data for a deployed model, or physical trials.
 Each `meta.json` retains its original commit and command; JSONL records retain
@@ -39,3 +40,13 @@ strict simulator check, not necessarily robot-confirmed completion.
 | `dev_tight_clump_v1` | Tight knots (PBD rope), clump method without anchor, 5 N vs no FF | cb17402 | 24 | FF 5 N: 4/12; no FF: 10/12 |
 | `dev_tight_clump_v2` | Tight knots, anchored clump pulls, rigid rope/grip (slips at 25 N) | 6b75ab5 | 24 | FF 5 N: 5/12; no FF: 7/12 |
 | `dev_tight_clump_v3` | Tight knots, anchored pulls, rope stretch + grip give; limits 5/10/15/20 N and no FF | e4e52b3 | 60 | FF 10 N: 2/12; FF 15 N: 5/12; FF 20 N: 5/12; FF 5 N: 3/12; no FF: 7/12 |
+
+## Completion-gating comparison
+
+- `dev_completion_recheck_off`: prior-gating control, seeds 600–611, 10/12 strictly untied, 8/12 robot-confirmed, zero false-done.
+- `dev_completion_recheck_on`: corrected gating, same seeds/settings, 10/12 strictly untied, 9/12 robot-confirmed, zero false-done.
+
+Both use PBD tight knots, 15 N, and 40 moves. Metadata record the tested planner
+file hash, base revision, and control/treatment distinction. These are new development
+records, not extensions of the historical run or held-out evidence. See
+[results](../docs/results.md) for limitations.

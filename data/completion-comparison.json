@@ -1,0 +1,275 @@
+{
+  "dev_completion_recheck_off": {
+    "trials": 12,
+    "untied": 10,
+    "confirmed": 8,
+    "false_done": 0,
+    "per_seed": [
+      {
+        "seed": 600,
+        "untied": true,
+        "confirmed": true,
+        "termination": "done",
+        "end_tests": [
+          "force_limit",
+          "passed"
+        ]
+      },
+      {
+        "seed": 601,
+        "untied": true,
+        "confirmed": true,
+        "termination": "done",
+        "end_tests": [
+          "passed"
+        ]
+      },
+      {
+        "seed": 602,
+        "untied": false,
+        "confirmed": false,
+        "termination": "max_moves",
+        "end_tests": [
+          "force_limit",
+          "grasp_failed"
+        ]
+      },
+      {
+        "seed": 603,
+        "untied": true,
+        "confirmed": true,
+        "termination": "done",
+        "end_tests": [
+          "force_limit",
+          "force_limit",
+          "passed"
+        ]
+      },
+      {
+        "seed": 604,
+        "untied": true,
+        "confirmed": true,
+        "termination": "done",
+        "end_tests": [
+          "force_limit",
+          "force_limit",
+          "passed"
+        ]
+      },
+      {
+        "seed": 605,
+        "untied": false,
+        "confirmed": false,
+        "termination": "max_moves",
+        "end_tests": [
+          "force_limit",
+          "force_limit",
+          "force_limit"
+        ]
+      },
+      {
+        "seed": 606,
+        "untied": true,
+        "confirmed": true,
+        "termination": "done",
+        "end_tests": [
+          "force_limit",
+          "force_limit",
+          "passed"
+        ]
+      },
+      {
+        "seed": 607,
+        "untied": true,
+        "confirmed": false,
+        "termination": "max_moves",
+        "end_tests": [
+          "unreachable",
+          "force_limit",
+          "force_limit",
+          "force_limit"
+        ]
+      },
+      {
+        "seed": 608,
+        "untied": true,
+        "confirmed": true,
+        "termination": "done",
+        "end_tests": [
+          "passed"
+        ]
+      },
+      {
+        "seed": 609,
+        "untied": true,
+        "confirmed": true,
+        "termination": "done",
+        "end_tests": [
+          "force_limit",
+          "passed"
+        ]
+      },
+      {
+        "seed": 610,
+        "untied": true,
+        "confirmed": true,
+        "termination": "done",
+        "end_tests": [
+          "force_limit",
+          "force_limit",
+          "passed"
+        ]
+      },
+      {
+        "seed": 611,
+        "untied": true,
+        "confirmed": false,
+        "termination": "max_moves",
+        "end_tests": [
+          "unreachable",
+          "force_limit",
+          "force_limit",
+          "unreachable",
+          "grasp_failed"
+        ]
+      }
+    ]
+  },
+  "dev_completion_recheck_on": {
+    "trials": 12,
+    "untied": 10,
+    "confirmed": 9,
+    "false_done": 0,
+    "per_seed": [
+      {
+        "seed": 600,
+        "untied": true,
+        "confirmed": true,
+        "termination": "done",
+        "end_tests": [
+          "force_limit",
+          "passed"
+        ]
+      },
+      {
+        "seed": 601,
+        "untied": true,
+        "confirmed": true,
+        "termination": "done",
+        "end_tests": [
+          "passed"
+        ]
+      },
+      {
+        "seed": 602,
+        "untied": false,
+        "confirmed": false,
+        "termination": "max_moves",
+        "end_tests": [
+          "force_limit",
+          "grasp_failed"
+        ]
+      },
+      {
+        "seed": 603,
+        "untied": true,
+        "confirmed": true,
+        "termination": "done",
+        "end_tests": [
+          "force_limit",
+          "force_limit",
+          "passed"
+        ]
+      },
+      {
+        "seed": 604,
+        "untied": true,
+        "confirmed": true,
+        "termination": "done",
+        "end_tests": [
+          "force_limit",
+          "force_limit",
+          "passed"
+        ]
+      },
+      {
+        "seed": 605,
+        "untied": false,
+        "confirmed": false,
+        "termination": "max_moves",
+        "end_tests": [
+          "force_limit",
+          "force_limit",
+          "force_limit"
+        ]
+      },
+      {
+        "seed": 606,
+        "untied": true,
+        "confirmed": true,
+        "termination": "done",
+        "end_tests": [
+          "force_limit",
+          "force_limit",
+          "passed"
+        ]
+      },
+      {
+        "seed": 607,
+        "untied": true,
+        "confirmed": false,
+        "termination": "max_moves",
+        "end_tests": [
+          "unreachable",
+          "force_limit",
+          "force_limit",
+          "force_limit"
+        ]
+      },
+      {
+        "seed": 608,
+        "untied": true,
+        "confirmed": true,
+        "termination": "done",
+        "end_tests": [
+          "passed"
+        ]
+      },
+      {
+        "seed": 609,
+        "untied": true,
+        "confirmed": true,
+        "termination": "done",
+        "end_tests": [
+          "force_limit",
+          "passed"
+        ]
+      },
+      {
+        "seed": 610,
+        "untied": true,
+        "confirmed": true,
+        "termination": "done",
+        "end_tests": [
+          "force_limit",
+          "force_limit",
+          "passed"
+        ]
+      },
+      {
+        "seed": 611,
+        "untied": true,
+        "confirmed": true,
+        "termination": "done",
+        "end_tests": [
+          "unreachable",
+          "force_limit",
+          "force_limit",
+          "unreachable",
+          "grasp_failed",
+          "passed"
+        ]
+      }
+    ]
+  }
+}
