@@ -35,3 +35,46 @@ real hardware. Higher development scores do not establish held-out generalizatio
 Keep simulation untying, robot-confirmed completion, human demonstration success,
 and autonomous physical success as separate quantities. Historical files must never
 be silently pooled with active development runs or physical outcomes.
+
+## Completion recognition correction (November 4, 2026)
+
+Archived `dev_strat_nofeed40` records show that five of six untied-but-unconfirmed
+cases had already spent three ordinary confirmation attempts while still knotted.
+The controller then prohibited all later tests. A grasp miss also consumed that
+budget even though it never tested knot resistance.
+
+The correction reserves one additional physical confirmation attempt after the
+ordinary failure cap, only when the camera sees zero crossing spots and both ends.
+Missed grasps no longer consume ordinary or reserved confirmation budgets. They
+still consume episode moves and retry spacing. Force limits, physical pull-apart
+requirements, post-test camera confirmation, error handling, and the overall move
+budget are unchanged. Camera appearance alone cannot declare success.
+
+A paired development comparison on seeds 600–611 used current base
+`519d599cc8845a5864bd4536c011005e98b7052b`, PBD tight knots, camera perception,
+15 N strand pulls, 40 moves, and no feed moves, on Windows/Python 3.12 with GLFW:
+- Prior gating control: 10/12 strictly untied, 8/12 robot-confirmed, 0 false-done.
+- Corrected gating: 10/12 strictly untied, 9/12 robot-confirmed, 0 false-done.
+- Seed 611 now retries after a missed grasp and passes confirmation.
+- Seed 607 remains untied but unconfirmed at the move limit; seeds 602 and 605
+  remain knotted. Completion recognition is not fully solved.
+
+These results are not directly comparable with the older 11/12 and 5/12 totals:
+code revision/environment differ. Both conditions in this comparison used the
+same local environment. The control used the initial reserved-recheck implementation
+with its reserve disabled and original grasp-failure accounting, reproducing the
+prior gating. An exploratory reserve-only run also gave 10/12 untied and 8/12
+confirmed; the measured improvement here comes from allowing another grasp attempt.
+The reserved-clear-view case is exercised by regression tests, not demonstrated
+as a benchmark improvement in these 12 cases.
+
+Raw records and code-hash/configuration metadata are in
+`data/trials/dev_completion_recheck_off/` and
+`data/trials/dev_completion_recheck_on/`.
+This is a small reused development set, not held-out validation or hardware evidence.
+The simulator's strict knot check supplies the evaluation labels; controller
+decisions use only camera observations and hardware feedback.
+
+Validation: 57 targeted tests passed, including new budget-exhaustion, missed-grasp,
+physical rejection, camera disagreement, bounded-retry, and SafetyStop regressions.
+The interrupted-run/checkpointing issue was not changed.

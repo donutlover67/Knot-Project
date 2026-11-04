@@ -50,3 +50,12 @@ The completed mock/simulation tests are not hardware certification.
 One camera-only phone video can reveal a manipulation sequence, but cannot provide
 calibrated 3D motion or force measurements. The current perception interface requires
 registered depth, so ordinary RGB phone footage is not a drop-in robot sensor stream.
+
+## Completion retry budgets
+
+After three ordinary failed end-pull tests, one reserved test is allowed if a later
+valid camera view has zero crossing spots and both ends. A grasp miss consumes an
+episode move and retry spacing, but not a knot-resistance test allowance. Physical
+force/holding checks and the post-pull camera confirmation still decide success;
+the overall move/error budgets still apply. See [results](results.md) for the paired
+development comparison and remaining missed completion.

@@ -1,0 +1,23 @@
+{
+  "base_commit": "519d599cc8845a5864bd4536c011005e98b7052b",
+  "planner_file_sha256_utf8_lf": "3f18bb3feb27ffd45eae47ce7d017b2d04ec6aecf44d9efb68a00e04c2353a5b",
+  "max_clear_end_rechecks": 1,
+  "seeds": [
+    600,
+    601,
+    602,
+    603,
+    604,
+    605,
+    606,
+    607,
+    608,
+    609,
+    610,
+    611
+  ],
+  "platform": "Windows, Python 3.12, GLFW renderer",
+  "scope": "Paired development comparison, not held-out or physical validation",
+  "config": "PBD, tight overhand, camera, clump, 15 N, 40 moves, max_feeds=0",
+  "comparison": "Control: first recheck implementation with reserve disabled and original grasp-failure accounting, equivalent to prior episode gating. Treatment: final implementation with reserve enabled and grasp misses excluded from confirmation budgets."
+}
