@@ -1,23 +1,50 @@
 # Knot-Project (`knotbot`)
 
-Software for a two-arm machine that unties a loose overhand knot in a soft 10 mm rope. It uses
-one overhead RGB-D camera and a wrist load cell on each arm.
+Goal: develop a physical machine with two tweezer-like grippers that can untie a
+compact, tightened, ball-like knot in a single cord. The first defined knot is a
+single overhand knot, with both ends free. Arbitrary multi-knot tangles are not yet
+validated or the first hardware target.
 
-- **Method (clump pulling).** Grab a strand on the knot and pull it outward. If it doesn't budge
-  before the force limit, switch to another strand. Confirm "untied" by pulling the two ends
-  apart and checking with the camera.
-- **Real machine.** `docs/hardware.md`: write four small drivers, calibrate, run
-  `python -m knotbot.run_robot`.
-- **Simulation (MuJoCo).** A development tool for testing the method: `python -m knotbot.eval.run_trials`.
-- **Docs:**
-  - `docs/project-brief.md`: the plan
-  - `docs/design.md`: design decisions and sim-vs-real gaps
-  - `docs/results.md`: measured results
+**No physical robot success rate has been established.** Active data are PBD
+tight-knot development simulations. Older loose-knot MuJoCo experiments are kept
+separately under [historical/](historical/README.md) and must not be used as current
+performance claims, hardware qualification, or default evaluation data.
+
+## Current path to hardware
+
+1. Film two human-operated tweezers undoing the target tight overhand knot; see
+   [filming protocol](docs/filming-checklist.md). Keep failed attempts.
+2. Identify the actual grip, hold, loosen, regrip, and release sequence.
+3. Validate camera observations and individual motions on the selected hardware.
+4. Calibrate grip, force, motion, and rope behavior, then conduct logged physical trials.
+
+The current method uses camera-guided anchored pulls and a separate end-pull plus
+camera check for completion. The default physics engine is PBD. MuJoCo's earlier
+rope model remains for reproducibility and diagnostics, not hardware qualification.
+The local research project `knot-untangler` is separate and is not a dependency of
+this controller.
+
+## Run the intended simulation explicitly
 
 ```bash
-pip install -e .[test]
+pip install -e ".[test]"
+python -m knotbot.eval.run_trials --set dev --n 1 --planner clump --knot tight --perception camera --ff on --limits 5 --max-moves 20 --workers 1 --out runs/tight_clump_dev
 ```
 
+This is a development command, not a benchmark claim or a force recommendation
+for the real cord. Explicit planner selection is required because the simulation
+CLI still defaults to the older trace-based `baseline` planner.
+
 ```bash
-MUJOCO_GL=osmesa python -m pytest -q tests/
+python -m pytest -q tests/
 ```
+
+Rendering defaults in the test/runner setup target Linux OSMesa. On Windows set
+`MUJOCO_GL=glfw` and `PYOPENGL_PLATFORM=win32` before running.
+
+- [Current scope](docs/project-brief.md)
+- [Current design and limitations](docs/design.md)
+- [Tight-knot development results](docs/results.md)
+- [Active data inventory](data/README.md)
+- [Hardware integration](docs/hardware.md)
+- [Historical archive and provenance](historical/README.md)
