@@ -1,7 +1,7 @@
 [project]
 name = "knotbot"
 version = "0.1.0"
-description = "Simulation test bench for a two-arm, camera + force guided rope-untying machine"
+description = "Topological disentanglement of deformable linear objects: force-guided bimanual knot untying with knot-invariant verification"
 requires-python = ">=3.10"
 dependencies = [
   "numpy>=1.26",

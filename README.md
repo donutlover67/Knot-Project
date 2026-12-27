@@ -1,4 +1,18 @@
-# Knot-Project (`knotbot`)
+# Topological Disentanglement of Deformable Linear Objects
+
+*Force-guided bimanual manipulation, with knot-invariant verification (code package: `knotbot`)*
+
+**Description.** This project studies how a robot can untie a knot it can only see and feel.
+A rope is a deformable linear object: its shape has nearly unlimited degrees of freedom, and
+its state that matters, knotted or not, is topological rather than geometric. The work
+combines three ideas. Knot theory gives the success test: the rope's crossings from an
+overhead RGB-D camera form a Gauss code, and a knot counts as removed only when its
+Alexander polynomial is trivial. Contact-rich manipulation gives the strategy: two arms
+grasp strands of a tight, ball-like knot and pull, and a wrist load cell stops any pull
+that exceeds a set tension, so the planner switches to a different strand. A custom
+position-based-dynamics rope simulator, in which the rope cannot pass through itself,
+serves as the test bench, and a separate hardware layer drives real arms.
+
 
 Goal: develop a physical machine with two tweezer-like grippers that can untie a
 compact, tightened, ball-like knot in a single cord. The first defined knot is a
